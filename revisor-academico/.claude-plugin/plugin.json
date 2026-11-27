@@ -1,7 +1,7 @@
 {
   "name": "revisor-academico",
   "version": "2.0.0",
-  "description": "Revisão editorial de relatórios acadêmicos em LaTeX (ABNT/Inatel, com fallback ao padrão do documento): aponta problemas de LaTeX, gramática, terminologia, estrutura e conteúdo técnico em arquivos Markdown, sem alterar os arquivos-fonte.",
+  "description": "Revisão editorial de relatórios acadêmicos em LaTeX: reconhece a ABNT e variações institucionais (como a do Inatel) e, quando nenhuma se aplica, segue o padrão do próprio documento. Aponta problemas de LaTeX, gramática, terminologia, estrutura e conteúdo técnico em Markdown, sem alterar os arquivos-fonte.",
   "author": {
     "name": "Vitor",
     "email": "vitorrditoro@gmail.com"

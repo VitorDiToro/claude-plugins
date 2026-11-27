@@ -1,8 +1,9 @@
 # Development guide
 
 This repository **is** a Claude Code plugin marketplace (`ditoro-plugins`): a catalog of plugins,
-each shipping one or more skills. There is no build step, runtime, or dependencies — the "code" is
-Markdown skills plus JSON manifests that Claude Code reads.
+each shipping one or more skills. There is no build step — the "code" is mostly Markdown skills plus
+JSON manifests that Claude Code reads. A skill may also ship helper scripts with their own tests
+(currently only `revisor-academico`; see [Skills with scripts](#skills-with-scripts)).
 
 ## Repository structure
 
@@ -18,7 +19,9 @@ claude-plugins/                          # the repo IS the marketplace
     ├── .claude-plugin/plugin.json       # plugin version
     └── skills/<skill>/
         ├── SKILL.md                     # skill version (metadata.version)
-        └── CHANGELOG.md                 # per-skill history
+        ├── CHANGELOG.md                 # per-skill history
+        ├── references/                  # optional: docs the skill loads on demand
+        └── scripts/                     # optional: helper scripts + their test_*.py
 ```
 
 ## Versioning: three independent layers
@@ -44,15 +47,22 @@ A skill's frontmatter requires only `name` and `description`; everything under `
 4. `README.md` — update the version in the plugins table (**both** language sections).
 5. Commit and push. Installed copies update via `/plugin marketplace update ditoro-plugins`.
 
-Touch `marketplace.json` (`metadata.version` + the `plugins[]` array) **only** when adding or
-removing a plugin from the catalog.
+**On every PR merged into `main` and every direct commit to `main`**, review the plugin's
+`description` in **both** `<plugin>/.claude-plugin/plugin.json` and its `plugins[]` entry in
+`marketplace.json`, and update them if they no longer match what the skill does. Nothing else in
+the release steps touches `marketplace.json`, so without this check its description freezes at the
+day the plugin was added.
+
+Bump the marketplace `metadata.version` **only** when adding or removing a plugin from the catalog;
+a description update alone does not bump it.
 
 ## Testing a plugin locally
 
-Point a marketplace at the local checkout instead of GitHub:
+Point a marketplace at your local clone instead of GitHub (replace the placeholder with the
+absolute path of your checkout):
 
 ```
-/plugin marketplace add /home/vitor/git/claude-plugins
+/plugin marketplace add /path/to/your/claude-plugins-checkout
 /plugin install <plugin>@ditoro-plugins
 ```
 
@@ -65,6 +75,21 @@ Point a marketplace at the local checkout instead of GitHub:
 3. Add a row to the README plugins table (**both** language sections), linking to `docs/<plugin>.md`.
 4. Write `docs/<plugin>.md`.
 
+## Skills with scripts
+
+`revisor-academico` runs a deterministic pre-pass (its "Fase 0") through Python scripts in
+`skills/revisor-academico/scripts/`. They use only the standard library; at runtime they also need
+`hunspell` with the `pt_BR` dictionary (e.g. `sudo apt-get install hunspell hunspell-pt-br`).
+Tests are `unittest` modules (`test_*.py`) next to the scripts, with fixtures under `tests/`:
+
+```
+cd revisor-academico/skills/revisor-academico/scripts
+python3 -m unittest discover -p 'test_*.py'
+```
+
+The spell-check tests fail if the `pt_BR` dictionary is not installed. `__pycache__/` is
+git-ignored.
+
 ## Conventions
 
 - **Skill language behavior:** a skill's commit messages stay in **English**; what a skill says to
@@ -73,7 +98,7 @@ Point a marketplace at the local checkout instead of GitHub:
 - **Repo docs language:** `README.md` is **bilingual** (English first, then Português); this dev
   guide is **English**; per-plugin docs are **bilingual by default**. Exception: a skill whose
   subject is intrinsically a single language may be documented in that language — e.g.
-  `desrobotizar` is **pt-BR only**.
+  `desrobotizar` and `revisor-academico` are **pt-BR only**.
 - **Commits:** Conventional Commits v1.0.0 (this repo dogfoods `commit-helper`); commit messages in
   English.
 - **Skill quality bar:** skills are reviewed against the `superpowers:writing-skills` skill.

@@ -6,8 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This repo **is** a Claude Code plugin marketplace named `ditoro-plugins` (published at
 https://github.com/VitorDiToro/claude-plugins). Not application code — a catalog of plugins, each
-shipping one or more skills. No build, no tests, no dependencies; the "code" is Markdown skills plus
-JSON manifests that Claude Code reads.
+shipping one or more skills. No build step; the "code" is mostly Markdown skills plus JSON manifests
+that Claude Code reads. Exception: `revisor-academico` ships Python helper scripts (stdlib-only, plus
+`hunspell` + the `pt_BR` dictionary at runtime) with `unittest` tests — see
+[docs/development.md](docs/development.md#skills-with-scripts).
 
 ## Three independent version layers
 
@@ -29,7 +31,8 @@ Plugin and skill move together (same number); the marketplace version moves only
   user follows the **user's conversation language** (see `commit-helper`). Do not hard-code a single
   user-facing language.
 - **Repo docs language:** `README.md` is bilingual (English then Português); `docs/development.md`
-  is English; per-plugin docs are bilingual by default (`desrobotizar` is pt-BR only).
+  is English; per-plugin docs are bilingual by default (`desrobotizar` and `revisor-academico` are
+  pt-BR only).
 - **Commits:** Conventional Commits v1.0.0 (dogfooding `commit-helper`), messages in English.
 - **Skill quality bar:** review skills against `superpowers:writing-skills`. Behavioral/discovery
   changes warrant its subagent test; bookkeeping changes (version metadata) do not.
@@ -37,5 +40,8 @@ Plugin and skill move together (same number); the marketplace version moves only
 
 ## Gotchas
 
+- Every PR merged into `main` / commit to `main`: re-check each touched plugin's `description` in
+  **both** `plugin.json` and `marketplace.json` (the release steps never touch the latter, so it
+  drifts). A description edit does not bump the marketplace version.
 - `handoff-*.md` are git-ignored on purpose (personal session dumps; the repo is public). Read them
   for context, never commit.
