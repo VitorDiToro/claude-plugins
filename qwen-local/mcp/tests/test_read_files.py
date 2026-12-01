@@ -687,6 +687,23 @@ class TransformTest(ReadFilesTestBase):
         self.assertEqual(self.records()[-1]["written"], [out_b])
 
 
+class SkippedListTest(unittest.TestCase):
+    def test_more_reasons_than_shown(self):
+        runs = server.store.Store("/runs")
+        for extra, tail in ((2, "- 2 more files, for 2 other reasons"),
+                            (1, "- 1 more file, for 1 other reason")):
+            with self.subTest(extra=extra):
+                skipped = [("/x/f{:02d}".format(i), "reason {:02d}".format(i))
+                           for i in range(10 + extra)]
+                text = server._with_skipped("answer", skipped, runs)
+                lines = text.split("\n")
+                self.assertEqual(lines[2], "[qwen-local] Not read ({} files):".format(10 + extra))
+                self.assertEqual(lines[3], "- reason 00: 1 file: /x/f00")
+                self.assertEqual(lines[-2], tail)
+                self.assertIn("/runs/runs.jsonl", lines[-1])
+                self.assertEqual(len(re.findall(r"/x/f\d\d", text)), 10)
+
+
 class RegistrationTest(unittest.TestCase):
     def test_qwen_read_files_registration(self):
         tool = server.TOOLS["qwen_read_files"]

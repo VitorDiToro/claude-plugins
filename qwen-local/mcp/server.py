@@ -769,8 +769,9 @@ def _with_skipped(body, skipped, runs):
             ))
     others = sum(len(by_reason[reason]) for reason in reasons[SKIPPED_EXAMPLES:])
     if others:
-        lines.append("- {} more, for {} other reasons".format(
-            _files_count(others), len(reasons) - SKIPPED_EXAMPLES
+        other_reasons = len(reasons) - SKIPPED_EXAMPLES
+        lines.append("- {} more file{}, for {} other reason{}".format(
+            others, "" if others == 1 else "s", other_reasons, "" if other_reasons == 1 else "s"
         ))
     if sum(map(len, picked)) < len(skipped):
         lines.append("The " + _full_list(runs, "skipped") + ".")
