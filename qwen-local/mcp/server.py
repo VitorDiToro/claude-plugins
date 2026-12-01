@@ -5,15 +5,19 @@ This module provides:
 - an extensible tool registry (:data:`TOOLS` plus :func:`register` / :func:`tool`)
   so other modules add tools without touching the dispatch logic;
 - :func:`dispatch`, which turns one JSON-RPC request into one response
-  (or ``None`` for notifications); and
+  (or ``None`` for notifications);
 - the tools :func:`qwen_status` and :func:`qwen_read_files`, registered
-  through that mechanism.
+  through that mechanism; and
+- :func:`serve`, the stdio loop, which runs each ``tools/call`` in its own
+  thread and honors ``notifications/cancelled``.
 
 Standard library only.
 """
 
+import collections
 import json
 import sys
+import threading
 
 import client
 import config
@@ -32,32 +36,40 @@ INVALID_PARAMS = -32602
 # Tool registry                                                               #
 # --------------------------------------------------------------------------- #
 class Tool:
-    """A callable MCP tool with its advertised schema."""
+    """A callable MCP tool with its advertised schema.
 
-    __slots__ = ("name", "schema", "fn", "description")
+    A ``cancellable`` tool is called with an extra ``cancel`` keyword argument,
+    a ``threading.Event`` set when the client cancels the call.
+    """
 
-    def __init__(self, name, schema, fn, description=""):
+    __slots__ = ("name", "schema", "fn", "description", "cancellable")
+
+    def __init__(self, name, schema, fn, description="", cancellable=False):
         self.name = name
         self.schema = schema
         self.fn = fn
         self.description = description
+        self.cancellable = cancellable
 
 
 # Module-level registry other modules extend via register().
 TOOLS = {}
 
 
-def register(name, schema, fn, description=""):
-    """Register a tool in :data:`TOOLS`. Returns ``fn`` for decorator use."""
-    TOOLS[name] = Tool(name, schema, fn, description)
+def register(name, schema, fn, description="", cancellable=False):
+    """Register a tool in :data:`TOOLS`. Returns ``fn`` for decorator use.
+
+    A ``cancellable`` tool is called as ``fn(**arguments, cancel=<Event>)``.
+    """
+    TOOLS[name] = Tool(name, schema, fn, description, cancellable)
     return fn
 
 
-def tool(name, schema, description=""):
+def tool(name, schema, description="", cancellable=False):
     """Decorator form of :func:`register`."""
 
     def decorator(fn):
-        register(name, schema, fn, description)
+        register(name, schema, fn, description, cancellable)
         return fn
 
     return decorator
@@ -82,11 +94,14 @@ def _tool_result(value):
     return {"content": [{"type": "text", "text": text}], "structuredContent": value}
 
 
-def dispatch(request):
+def dispatch(request, cancel=None):
     """Handle one JSON-RPC 2.0 request; return the response or ``None``.
 
     ``None`` is returned for notifications (requests without an ``id``) and for
     the ``notifications/initialized`` lifecycle message.
+
+    ``cancel`` (a ``threading.Event``) is passed to a cancellable tool as its
+    ``cancel`` argument; without one, the tool gets a fresh, never-set event.
     """
     method = request.get("method")
     req_id = request.get("id")
@@ -122,7 +137,12 @@ def dispatch(request):
         if entry is None:
             return _error(req_id, INVALID_PARAMS, f"Unknown tool: {name!r}")
         try:
-            value = entry.fn(**arguments)
+            if entry.cancellable:
+                if cancel is None:
+                    cancel = threading.Event()
+                value = entry.fn(**arguments, cancel=cancel)
+            else:
+                value = entry.fn(**arguments)
         except Exception as exc:  # report tool errors in-band, never crash the loop
             return _result(
                 req_id,
@@ -284,22 +304,70 @@ register(
 # --------------------------------------------------------------------------- #
 # stdio transport                                                            #
 # --------------------------------------------------------------------------- #
+# One in-flight ``tools/call``: its JSON-RPC id, its cancel event, its worker.
+_Call = collections.namedtuple("_Call", "request_id cancel worker")
+
+
 def serve(stdin=None, stdout=None):
-    """Run the newline-delimited JSON-RPC loop over stdio until EOF."""
+    """Run the newline-delimited JSON-RPC loop over stdio until EOF.
+
+    Each ``tools/call`` runs in its own daemon worker thread, so the loop keeps
+    reading while a call is in progress; every other message is handled inline.
+    Writes to ``stdout`` are serialized with a lock. Each call gets a
+    ``threading.Event``: a ``notifications/cancelled`` naming the call's id
+    (``params.requestId``) sets it, and the call's response is then never
+    written. At EOF every in-flight event is set and the workers are waited
+    for before returning.
+    """
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
-    for line in stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            request = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        response = dispatch(request)
-        if response is not None:
+    write_lock = threading.Lock()
+    inflight = []  # _Call entries; only this (reading) thread touches the list
+
+    def write(response):
+        with write_lock:
             stdout.write(json.dumps(response) + "\n")
             stdout.flush()
+
+    def work(request, cancel):
+        response = dispatch(request, cancel=cancel)
+        if response is not None and not cancel.is_set():
+            write(response)
+
+    try:
+        for line in stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(request, dict):
+                continue
+
+            method = request.get("method")
+            if method == "tools/call":
+                inflight[:] = [call for call in inflight if call.worker.is_alive()]
+                cancel = threading.Event()
+                worker = threading.Thread(target=work, args=(request, cancel), daemon=True)
+                inflight.append(_Call(request.get("id"), cancel, worker))
+                worker.start()
+            elif method == "notifications/cancelled":
+                params = request.get("params")
+                target = params.get("requestId") if isinstance(params, dict) else None
+                for call in inflight:
+                    if target is not None and call.request_id == target:
+                        call.cancel.set()
+            else:
+                response = dispatch(request)
+                if response is not None:
+                    write(response)
+    finally:
+        for call in inflight:
+            call.cancel.set()
+        for call in inflight:
+            call.worker.join()
 
 
 if __name__ == "__main__":
