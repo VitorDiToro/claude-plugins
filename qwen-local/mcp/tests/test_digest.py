@@ -10,6 +10,7 @@ Run with::
 
 import http.client
 import json
+import re
 import socket
 import threading
 import unittest
@@ -63,6 +64,29 @@ def _user(request):
 
 def _lines(first, last):
     return "".join("line {}\n".format(i) for i in range(first, last + 1))
+
+
+def _digits(first, last):
+    """Digit-only lines, which the local model's tokenizer splits one digit per token."""
+    return "".join("{}\n".format(i) for i in range(first, last + 1))
+
+
+def _no_tokenize():
+    """Patch ``client.tokenize`` to answer as a server without ``/tokenize`` does."""
+    return mock.patch.object(client, "tokenize", return_value=None)
+
+
+def _echo_first_line(request):
+    """A consolidate reply: the first line of a part's material, or "final" for the join."""
+    user = _user(("", request))
+    if "\n\nMaterial (" not in user:
+        return _reply("final")
+    return _reply(user.split("):\n", 1)[1].split("\n", 1)[0])
+
+
+def _echo_text(request):
+    """A transform reply: the request's text, unchanged."""
+    return _reply(_user(("", request)).split(":\n", 2)[2])
 
 
 # Numbered, this text needs exactly two parts of TWO_PART_BUDGET tokens.
@@ -308,7 +332,7 @@ class FailureTest(unittest.TestCase):
     def test_any_chat_exception_raises_unavailable(self):
         for exc in (ValueError("bad"), AttributeError("bad"), http.client.InvalidURL("bad")):
             with self.subTest(exc=type(exc).__name__):
-                with mock.patch.object(client, "chat", side_effect=exc):
+                with _no_tokenize(), mock.patch.object(client, "chat", side_effect=exc):
                     with self.assertRaises(digest.ModelUnavailable):
                         digest.consolidate("a\n", "x", cfg=_cfg("http://unused"))
                     with self.assertRaises(digest.ModelUnavailable):
@@ -348,7 +372,7 @@ class FailureTest(unittest.TestCase):
             self.assertIs(body["chat_template_kwargs"]["enable_thinking"], True)
 
     def test_chat_timeout_is_one_hour(self):
-        with mock.patch.object(client, "chat", return_value={
+        with _no_tokenize(), mock.patch.object(client, "chat", return_value={
             "message": {"content": "ok"}, "timings": {}, "finish_reason": "stop"
         }) as chat:
             digest.consolidate("a\n", "x", cfg=_cfg("http://unused"))
@@ -384,7 +408,8 @@ class FailureTest(unittest.TestCase):
                     cancel.set()  # the user cancels right after part 1 came back
                     return {"message": {"content": "p1"}, "timings": {}, "finish_reason": "stop"}
 
-                with mock.patch.object(client, "chat", side_effect=chat_then_cancel) as chat:
+                with _no_tokenize(), \
+                        mock.patch.object(client, "chat", side_effect=chat_then_cancel) as chat:
                     with self.assertRaises(digest.Cancelled):
                         run(
                             TWO_PART_TEXT,
@@ -396,9 +421,160 @@ class FailureTest(unittest.TestCase):
                 self.assertEqual(chat.call_count, 1)
 
     def test_qwen_cancelled_raises_cancelled(self):
-        with mock.patch.object(client, "chat", side_effect=client.QwenCancelled("stop")):
+        with _no_tokenize(), \
+                mock.patch.object(client, "chat", side_effect=client.QwenCancelled("stop")):
             with self.assertRaises(digest.Cancelled):
                 digest.consolidate("a\n", "x", cfg=_cfg("http://unused"))
+
+
+class CalibrationTest(unittest.TestCase):
+    def test_calibrated_split_for_digit_heavy_text(self):
+        text = _digits(1, 2000)
+        numbered = digest.number_lines(text)
+        budget = 1000
+        estimated = len(digest.split_parts(numbered, budget))  # characters / 3.5
+        limit = 4000  # fits a calibrated part, not a part sized by the old estimate
+        self.assertGreater(len(digest.CONSOLIDATE_SYSTEM) + budget * 3.5, limit)
+        with FakeOpenAI(tokens_per_char=1.0, context_limit=limit,
+                        chat_response=_reply("found")) as fake:
+            result = digest.consolidate(
+                text, "find 1234", cfg=_cfg(fake.base_url, max_parts=100), part_tokens=budget
+            )
+        self.assertEqual(result["text"], "found")
+        self.assertEqual(fake.tokenize_requests, [{"content": numbered}])
+        # At one token per character, ~3.5 times more parts than the old estimate gave.
+        self.assertGreaterEqual(result["parts"], 3 * estimated)
+        self.assertLessEqual(result["parts"], 4 * estimated + 1)
+        # Every request fitted: none was refused and re-split.
+        self.assertEqual(len(fake.requests), result["parts"] + 1)
+        for _, body in fake.requests:
+            self.assertLessEqual(fake.tokens(body), limit)
+        for _, body in fake.requests[:-1]:
+            material = body["messages"][-1]["content"].split("):\n", 1)[1]
+            self.assertLessEqual(len(material), budget * 0.9)
+
+    def test_calibrated_too_large_checked_before_any_request(self):
+        text = _digits(1, 2000)
+        numbered = digest.number_lines(text)
+        estimated = len(digest.split_parts(numbered, 1000))
+        with FakeOpenAI(tokens_per_char=1.0) as fake:
+            with self.assertRaises(digest.TooLarge) as ctx:
+                digest.consolidate(
+                    text, "x", cfg=_cfg(fake.base_url, max_parts=estimated), part_tokens=1000
+                )
+        self.assertGreater(ctx.exception.parts_needed, estimated)
+        self.assertEqual(ctx.exception.est_tokens, len(numbered))  # the real count
+        self.assertEqual(fake.requests, [])
+
+    def test_transform_max_tokens_uses_calibrated_estimate(self):
+        text = "7" * 700 + "\n"
+        with FakeOpenAI(tokens_per_char=1.0, chat_response=_reply("y")) as fake:
+            digest.transform(text, "upper-case", cfg=_cfg(fake.base_url))
+        self.assertEqual(fake.tokenize_requests, [{"content": text}])  # not numbered
+        self.assertEqual(fake.requests[0][1]["max_tokens"], 2 * 701 + 1024)
+
+    def test_large_text_measured_on_three_samples(self):
+        calls = []
+
+        def count(sample, *, base_url, timeout=60.0):
+            calls.append(sample)
+            return len(sample) // 2  # two characters per token
+
+        whole = _digits(1, 150_000)  # ~1 MB
+        large = _digits(1, 200_000)  # over 1 MB
+        self.assertLessEqual(len(whole), 1_000_000)
+        self.assertGreater(len(large), 1_000_000)
+        with mock.patch.object(client, "tokenize", side_effect=count), \
+                mock.patch.object(client, "chat") as chat:
+            with self.assertRaises(digest.TooLarge) as small_ctx:
+                digest.transform(whole, "x", cfg=_cfg("http://unused", max_parts=1))
+            self.assertEqual(calls, [whole])
+            calls.clear()
+            with self.assertRaises(digest.TooLarge) as large_ctx:
+                digest.transform(large, "x", cfg=_cfg("http://unused", max_parts=1))
+        chat.assert_not_called()
+        self.assertEqual(small_ctx.exception.est_tokens, len(whole) // 2)
+        self.assertEqual([len(sample) for sample in calls], [200_000] * 3)
+        # Evenly spaced: from the start, the middle and the end.
+        step = (len(large) - 200_000) // 2
+        self.assertEqual(calls, [large[k * step:k * step + 200_000] for k in range(3)])
+        self.assertLessEqual(len(large) - (2 * step + 200_000), 1)
+        self.assertEqual(large_ctx.exception.est_tokens, round(len(large) / 2))
+
+    def test_tokenize_down_is_unavailable(self):
+        closed = _cfg("http://127.0.0.1:{}".format(_closed_port()))
+        with mock.patch.object(client, "chat") as chat:
+            with self.assertRaises(digest.ModelUnavailable):
+                digest.consolidate(TWO_PART_TEXT, "x", cfg=closed)
+            with self.assertRaises(digest.ModelUnavailable):
+                digest.transform(TWO_PART_TEXT, "x", cfg=closed)
+        chat.assert_not_called()
+
+
+class OverflowTest(unittest.TestCase):
+    """Parts sized by the old estimate (no ``/tokenize``) that the server refuses."""
+
+    def test_overflow_resplits_instead_of_unavailable(self):
+        text = _lines(1, 400)
+        numbered = digest.number_lines(text)
+        limit = 800  # holds a quarter of the material, not a half
+        with FakeOpenAI(context_limit=limit, chat_response=_echo_first_line) as fake:
+            result = digest.consolidate(text, "x", cfg=_cfg(fake.base_url))
+        self.assertEqual(result["text"], "final")
+        self.assertGreaterEqual(result["parts"], 4)
+        refused = [body for _, body in fake.requests if fake.tokens(body) > limit]
+        accepted = [body for _, body in fake.requests if fake.tokens(body) <= limit]
+        self.assertGreaterEqual(len(refused), 3)  # the whole, then both halves
+        self.assertEqual(len(accepted), result["parts"] + 1)
+        # The parts cover the lines in order, and the join labels each with its range.
+        reduce = accepted[-1]["messages"][-1]["content"]
+        self.assertIn("read in {} parts".format(result["parts"]), reduce)
+        labels = re.findall(r"Answer for part (\d+) of (\d+), lines (\d+)-(\d+):\n(.*)", reduce)
+        self.assertEqual(len(labels), result["parts"])
+        expected_first = 1
+        for k, (part, total, first, last, answer) in enumerate(labels, 1):
+            self.assertEqual((int(part), int(total)), (k, result["parts"]))
+            self.assertEqual(int(first), expected_first)
+            self.assertEqual(answer, "L{0}: line {0}".format(first))
+            expected_first = int(last) + 1
+        self.assertEqual(expected_first, 401)
+        sent = "".join(body["messages"][-1]["content"].split("):\n", 1)[1]
+                       for body in accepted[:-1])
+        self.assertEqual(sent, numbered)
+
+    def test_transform_overflow_resplits_and_keeps_text(self):
+        paragraph = "Some words here,  with  spacing\n\n"
+        for text in (paragraph * 180 + "tail  \n", "x" * 6000):  # lines; one long line
+            with self.subTest(lines=text.count("\n")):
+                with FakeOpenAI(context_limit=900, chat_response=_echo_text) as fake:
+                    result = digest.transform(text, "x", cfg=_cfg(fake.base_url))
+                self.assertEqual(result["text"], text)
+                self.assertGreaterEqual(result["parts"], 4)  # a half does not fit either
+                refused = [body for _, body in fake.requests if fake.tokens(body) > 900]
+                self.assertEqual(len(fake.requests), result["parts"] + len(refused))
+                self.assertGreaterEqual(len(refused), 3)
+
+    def test_overflow_beyond_max_parts_is_too_large(self):
+        text = _lines(1, 400)
+        for run, limit in ((digest.consolidate, 800), (digest.transform, 500)):
+            with self.subTest(run=run.__name__):
+                with FakeOpenAI(context_limit=limit, chat_response=_echo_text) as fake:
+                    with self.assertRaises(digest.TooLarge) as ctx:
+                        run(text, "x", cfg=_cfg(fake.base_url, max_parts=2))
+                self.assertGreater(ctx.exception.parts_needed, 2)
+                self.assertGreater(ctx.exception.est_tokens, 0)
+
+    def test_reduce_overflow_is_too_large(self):
+        def chat(messages, **kwargs):
+            if "read in 2 parts" in messages[-1]["content"]:
+                raise client.QwenContextExceeded("the join does not fit")
+            return {"message": {"content": "p"}, "timings": {}, "finish_reason": "stop"}
+
+        with _no_tokenize(), mock.patch.object(client, "chat", side_effect=chat):
+            with self.assertRaises(digest.TooLarge):
+                digest.consolidate(
+                    TWO_PART_TEXT, "x", cfg=_cfg("http://unused"), part_tokens=TWO_PART_BUDGET
+                )
 
 
 if __name__ == "__main__":

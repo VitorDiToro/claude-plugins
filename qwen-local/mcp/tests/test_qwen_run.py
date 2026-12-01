@@ -212,6 +212,30 @@ class QwenRunTest(QwenRunTestBase):
         self.assertEqual(_header(result)["note"], "local-model-unavailable")
         self.assertIn(_seq(1, 3000), result)
 
+    def test_digit_heavy_output_sized_by_real_tokens(self):
+        # The local model's tokenizer counts every digit: numbered, this output is one
+        # token per character, ~3.5 times what characters / 3.5 estimates.
+        fake = self.fake(chat_response=_reply(ANSWER), tokens_per_char=1.0,
+                         context_limit=131072)
+        result = self.qwen_run("seq 1 20000", "What is on line 12345?")
+        header = _header(result)
+        self.assertEqual((header["source"], header["parts"]), ("local-model", "4"))
+        self.assertEqual(_body(result), ANSWER)
+        self.assertEqual(len(fake.requests), 5)  # four parts and the join, none refused
+        for _, body in fake.requests:
+            self.assertLessEqual(fake.tokens(body), 131072)
+
+    def test_context_overflow_is_not_model_down(self):
+        # Without /tokenize, parts are sized by the estimate; one the server refuses
+        # is split and sent again, instead of reading as "model unavailable".
+        fake = self.fake(chat_response=_reply(ANSWER), context_limit=50_000)
+        result = self.qwen_run("seq 1 20000")
+        header = _header(result)
+        self.assertEqual((header["source"], header["parts"]), ("local-model", "2"))
+        self.assertNotIn("note", header)
+        self.assertEqual(_body(result), ANSWER)
+        self.assertEqual(len(fake.requests), 4)  # refused whole, two halves, the join
+
     def test_too_large(self):
         fake = self.fake(chat_response=_reply(ANSWER))
         os.environ["QWEN_LOCAL_MAX_PARTS"] = "1"

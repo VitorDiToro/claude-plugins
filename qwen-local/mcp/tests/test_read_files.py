@@ -388,6 +388,47 @@ class TransformTest(ReadFilesTestBase):
         self.assertEqual(fake.requests, [])
         self.assertFalse(os.path.exists(self.out))
 
+    def test_transformar_too_large_measured_by_real_tokens(self):
+        fake = self.fake(chat_response=_upper, tokens_per_char=1.0)
+        os.environ["QWEN_LOCAL_MAX_PARTS"] = "1"
+        self.write("docs/a.md", "small\n")  # sorted first: would be done first
+        big = self.write("docs/b.md", "1234567\n" * 6000)  # 48K tokens; ~14K estimated
+        result = self.transform()
+        header = _header(result)
+        self.assertEqual((header["source"], header["note"]), ("none", "too-large"))
+        body = _body(result)
+        self.assertIn(big, body)
+        self.assertIn("~48000 estimated tokens", body)
+        self.assertEqual(fake.requests, [])
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_transformar_overflow_beyond_max_parts_midway(self):
+        # Without /tokenize, b.md passes the size check by the estimate, then turns
+        # out not to fit the server's context even in QWEN_LOCAL_MAX_PARTS parts.
+        self.fake(chat_response=_upper, context_limit=500)
+        os.environ["QWEN_LOCAL_MAX_PARTS"] = "2"
+        a = self.write("docs/a.md", "alpha\n")
+        b = self.write("docs/b.md", "".join("line {}\n".format(i) for i in range(1, 401)))
+        result = self.transform()
+        out_a, out_b = os.path.join(self.out, "a.md"), os.path.join(self.out, "b.md")
+        self.assertEqual(self.read(out_a), "ALPHA\n")
+        self.assertFalse(os.path.exists(out_b))
+        header = _header(result)
+        self.assertEqual((header["source"], header["note"]), ("local-model", "too-large"))
+        body = _body(result)
+        self.assertIn("1 of 2", body)
+        self.assertIn(b, body)
+        self.assertIn("QWEN_LOCAL_MAX_PARTS", body)
+        self.assertEqual(self.records()[-1]["written"], [out_a])
+        # The same document alone: nothing written, the too-large answer.
+        os.remove(a)
+        result = self.transform(overwrite=True)
+        header = _header(result)
+        self.assertEqual((header["source"], header["note"]), ("none", "too-large"))
+        self.assertIn(b, _body(result))
+        self.assertIn(header["log"], _body(result))
+        self.assertFalse(os.path.exists(out_b))
+
     def test_failure_midway_keeps_completed_files(self):
         fake = None
 

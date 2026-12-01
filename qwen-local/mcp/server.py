@@ -540,6 +540,11 @@ TRANSFORM_STOPPED = {
         "Continue without qwen-local for these (read them normally):"
     ),
     "cancelled": "Not written (cancelled):",
+    "too-large": (
+        "Not written: the first of these turned out too large for the local model, even in "
+        "QWEN_LOCAL_MAX_PARTS parts, so the run stopped there and nothing partial was written. "
+        "Split that file, then transform these in another call:"
+    ),
 }
 
 QWEN_READ_FILES_SCHEMA = {
@@ -662,11 +667,20 @@ def _plan_targets(paths, docs, mode, output_path, overwrite):
 
 
 def _too_large_doc(docs, cfg):
-    """The first doc ``digest.transform`` would refuse, as ``(doc, TooLarge)``; else ``None``."""
+    """The first doc ``digest.transform`` would refuse, as ``(doc, TooLarge)``; else ``None``.
+
+    Measured by digest itself, as the transform will measure it. With the
+    model server unreachable, ``None``: the transform then finds it down.
+    """
     for doc in docs:
-        needed = len(digest.split_parts(doc.text, digest.TRANSFORM_PART_TOKENS, prefer_blank=True))
-        if needed > max(cfg.max_parts, 1):
-            return doc, digest.TooLarge(needed, files.estimate_tokens(doc.text))
+        if not doc.text.strip():
+            continue  # written as it is, without the model
+        try:
+            digest.check_transform(doc.text, cfg=cfg)
+        except digest.TooLarge as exc:
+            return doc, exc
+        except digest.ModelUnavailable:
+            return None
     return None
 
 
@@ -689,10 +703,12 @@ def _transform_docs(docs, per_doc, instruction, *, cfg, think, cancel, runs):
 
     Returns a dict: ``written`` (``writer.write_text`` results), ``failed``
     (``(target, reason)``), ``pending`` (``(doc path, target)`` not done),
-    ``stop`` (``None``, ``"local-model-unavailable"`` or ``"cancelled"``),
-    ``parts``, ``warnings`` and ``first`` (the first written text, for the sample).
+    ``stop`` (``None``, ``"local-model-unavailable"``, ``"cancelled"`` or
+    ``"too-large"``, with ``too_large`` the ``(doc, TooLarge)``), ``parts``,
+    ``warnings`` and ``first`` (the first written text, for the sample).
     """
-    done = dict(written=[], failed=[], pending=[], stop=None, parts=0, warnings=[], first=None)
+    done = dict(written=[], failed=[], pending=[], stop=None, too_large=None, parts=0,
+                warnings=[], first=None)
     for index, (doc, target) in enumerate(zip(docs, per_doc)):
         result = {"text": doc.text, "parts": 0, "warnings": []}
         try:
@@ -704,6 +720,8 @@ def _transform_docs(docs, per_doc, instruction, *, cfg, think, cancel, runs):
             done["stop"] = "local-model-unavailable"
         except digest.Cancelled:
             done["stop"] = "cancelled"
+        except digest.TooLarge as exc:  # parts the server refused, split beyond the limit
+            done["stop"], done["too_large"] = "too-large", (doc, exc)
         if done["stop"]:
             done["pending"] = [(d.path, t) for d, t in zip(docs[index:], per_doc[index:])]
             break
@@ -838,6 +856,12 @@ def qwen_read_files(paths, instruction, think=False, output_path=None, mode="con
             body = _transform_body(done)
         elif done["stop"] == "cancelled":
             body = "Cancelled."
+        elif done["stop"] == "too-large":
+            doc, exc = done["too_large"]
+            body = _too_large_body(
+                doc.path, exc, digest.TRANSFORM_PART_TOKENS, cfg, target,
+                TRANSFORM_TOO_LARGE_ADVICE.format(log),
+            )
         else:
             body = _files_down_body(docs, target)
     body = _with_skipped(body, loaded.skipped)
