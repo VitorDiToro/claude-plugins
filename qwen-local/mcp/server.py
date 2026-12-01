@@ -17,6 +17,7 @@ import sys
 
 import client
 import config
+import files
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "qwen-local", "version": "1.0.0"}
@@ -201,6 +202,150 @@ def qwen_status():
 
 
 register("qwen_status", QWEN_STATUS_SCHEMA, qwen_status, QWEN_STATUS_DESCRIPTION)
+
+
+# --------------------------------------------------------------------------- #
+# Tools: qwen_ask / qwen_read_files                                           #
+# --------------------------------------------------------------------------- #
+# Generous timeout for a generation request: near the input budget a single
+# call can take a few minutes, so the client must not give up early.
+CHAT_TIMEOUT = 600  # seconds
+
+# Maximum estimated input tokens accepted by qwen_read_files, leaving the model
+# room to reason and reply within its context window.
+MAX_INPUT_TOKENS = 110_000
+
+
+def _chat(messages, cfg, think, max_tokens):
+    """Call the model, returning ``{"text", "timings"}`` or ``{"error"}``."""
+    try:
+        reply = client.chat(
+            messages,
+            base_url=cfg.base_url,
+            model=cfg.model,
+            think=think,
+            max_tokens=max_tokens,
+            timeout=CHAT_TIMEOUT,
+        )
+    except client.QwenConnectionError:
+        return {"error": SERVE_HINT}
+    message = reply.get("message") or {}
+    return {"text": message.get("content", ""), "timings": reply.get("timings", {})}
+
+
+QWEN_ASK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "prompt": {
+            "type": "string",
+            "description": "The question or instruction to send to the local model.",
+        },
+        "system": {
+            "type": "string",
+            "description": "Optional system message that sets the model's role or constraints.",
+        },
+        "think": {
+            "type": "boolean",
+            "description": "Enable the model's extended reasoning mode.",
+            "default": False,
+        },
+        "max_tokens": {
+            "type": "integer",
+            "description": "Optional cap on the number of tokens the model may generate.",
+        },
+    },
+    "required": ["prompt"],
+    "additionalProperties": False,
+}
+
+QWEN_ASK_DESCRIPTION = (
+    "Delegate a text question to the local model and return its answer. Sends a "
+    "single user message (with an optional system message) and reports the "
+    "response text and server timings. Use this to offload a self-contained "
+    "prompt without consuming the orchestrator's context."
+)
+
+
+def qwen_ask(prompt, system=None, think=False, max_tokens=None):
+    """Send a single prompt (plus optional system message) to the local model."""
+    cfg = config.load()
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    return _chat(messages, cfg, think, max_tokens)
+
+
+QWEN_READ_FILES_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Text files to read. Each path must resolve inside a configured "
+                "root and must not match the sensitive-file denylist."
+            ),
+        },
+        "instruction": {
+            "type": "string",
+            "description": "What the local model should do with the file contents.",
+        },
+        "think": {
+            "type": "boolean",
+            "description": "Enable the model's extended reasoning mode.",
+            "default": False,
+        },
+        "max_tokens": {
+            "type": "integer",
+            "description": "Optional cap on the number of tokens the model may generate.",
+        },
+    },
+    "required": ["paths", "instruction"],
+    "additionalProperties": False,
+}
+
+QWEN_READ_FILES_DESCRIPTION = (
+    "Read local text files and delegate an instruction over their contents to "
+    "the local model. Paths are restricted to the configured roots and refused "
+    "if they match the sensitive-file denylist. Inputs larger than the context "
+    "budget are refused before the model is called. Returns the response text "
+    "and server timings."
+)
+
+
+def qwen_read_files(paths, instruction, think=False, max_tokens=None):
+    """Read permitted files and ask the local model to act on them."""
+    cfg = config.load()
+    try:
+        bundle = files.gather(paths, cfg.roots)
+    except PermissionError as exc:
+        return {"error": str(exc)}
+    except OSError as exc:
+        return {"error": "could not read files: {}".format(exc)}
+
+    estimated = files.estimate_tokens(bundle)
+    if estimated > MAX_INPUT_TOKENS:
+        return {
+            "error": (
+                "input is too large: ~{} estimated tokens exceeds the {}-token "
+                "budget by ~{} tokens".format(
+                    estimated, MAX_INPUT_TOKENS, estimated - MAX_INPUT_TOKENS
+                )
+            )
+        }
+
+    messages = [{"role": "user", "content": "{}\n\n{}".format(instruction, bundle)}]
+    return _chat(messages, cfg, think, max_tokens)
+
+
+register("qwen_ask", QWEN_ASK_SCHEMA, qwen_ask, QWEN_ASK_DESCRIPTION)
+register(
+    "qwen_read_files",
+    QWEN_READ_FILES_SCHEMA,
+    qwen_read_files,
+    QWEN_READ_FILES_DESCRIPTION,
+)
 
 
 # --------------------------------------------------------------------------- #
