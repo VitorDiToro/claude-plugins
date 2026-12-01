@@ -166,6 +166,19 @@ class ConsolidateTest(unittest.TestCase):
         self.assertEqual(result["parts"], 2)
         limits = [body["max_tokens"] for _, body in fake.requests]
         self.assertEqual(limits, [4096, 4096, 16384])  # two parts, then the reduce
+        systems = [body["messages"][0]["content"] for _, body in fake.requests]
+        for system in systems[:2]:  # the parts: concise prompt
+            self.assertIn(digest.BRIEF_RULE, system)
+            self.assertNotIn(digest.LONG_RULE, system)
+        self.assertIn(digest.LONG_RULE, systems[2])  # the reduce: long prompt
+        self.assertNotIn(digest.BRIEF_RULE, systems[2])
+
+    def test_long_output_single_part_uses_long_prompt(self):
+        with FakeOpenAI(chat_response=_reply("ok")) as fake:
+            digest.consolidate("a\n", "summarize", cfg=_cfg(fake.base_url), long_output=True)
+        system = fake.requests[0][1]["messages"][0]["content"]
+        self.assertIn(digest.LONG_RULE, system)
+        self.assertNotIn(digest.BRIEF_RULE, system)
 
     def test_consolidate_multi_part_reduces(self):
         text = _lines(1, 60)
