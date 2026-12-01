@@ -49,9 +49,9 @@ def _closed_port():
 
 
 class ToolListTest(unittest.TestCase):
-    def test_toollist_is_status_and_read_files(self):
+    def test_toollist_is_final_three(self):
         names = {t["name"] for t in server.dispatch(LIST_REQ)["result"]["tools"]}
-        self.assertEqual(names, {"qwen_status", "qwen_read_files"})
+        self.assertEqual(names, {"qwen_status", "qwen_run", "qwen_read_files"})
 
 
 class StatusTest(unittest.TestCase):

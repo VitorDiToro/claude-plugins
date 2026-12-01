@@ -6,8 +6,10 @@ This module provides:
   so other modules add tools without touching the dispatch logic;
 - :func:`dispatch`, which turns one JSON-RPC request into one response
   (or ``None`` for notifications);
-- the tools :func:`qwen_status` and :func:`qwen_read_files`, registered
-  through that mechanism; and
+- :func:`format_result`, the plain-text result format of the tools that
+  read material for the model;
+- the tools :func:`qwen_status`, :func:`qwen_run` and :func:`qwen_read_files`,
+  registered through that mechanism; and
 - :func:`serve`, the stdio loop, which runs each ``tools/call`` in its own
   thread and honors ``notifications/cancelled``.
 
@@ -19,14 +21,18 @@ Standard library only.
 
 import collections
 import json
+import os
 import sys
 import threading
 
 import client
 import config
+import digest
 import files
 import prereqs
+import run
 import store
+import writer
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "qwen-local", "version": "1.0.0"}
@@ -205,6 +211,286 @@ def qwen_status():
 
 
 register("qwen_status", QWEN_STATUS_SCHEMA, qwen_status, QWEN_STATUS_DESCRIPTION)
+
+
+# --------------------------------------------------------------------------- #
+# Result format                                                               #
+# --------------------------------------------------------------------------- #
+VERIFY_LINE = (
+    "Read by the local model — verify the cited lines in the log before acting on them."
+)
+
+
+def _header_value(value):
+    """``value`` as text; quoted as a JSON string when it is empty or has spaces or quotes."""
+    text = str(value)
+    if not text or any(char.isspace() or char == '"' for char in text):
+        return json.dumps(text, ensure_ascii=False)
+    return text
+
+
+def format_result(header, body):
+    """Return a tool result: a ``[qwen-local] key=value ...`` line, then ``body``.
+
+    The pairs keep ``header``'s order, and keys whose value is ``None`` are
+    left out. When ``header["source"]`` is ``"local-model"``, a second line
+    says the answer is the local model's reading, to be verified. A blank
+    line separates the header from ``body``.
+    """
+    pairs = " ".join(
+        "{}={}".format(key, _header_value(value))
+        for key, value in header.items()
+        if value is not None
+    )
+    lines = ["[qwen-local] " + pairs]
+    if header.get("source") == "local-model":
+        lines.append(VERIFY_LINE)
+    return "\n".join(lines) + "\n\n" + body
+
+
+# --------------------------------------------------------------------------- #
+# Tool: qwen_run                                                              #
+# --------------------------------------------------------------------------- #
+# With the model down, outputs up to this many characters come back whole, as
+# Bash would return them; longer ones come back as their first OFFLINE_PREVIEW
+# characters and the log path.
+OFFLINE_INLINE_MAX = 30_000
+OFFLINE_PREVIEW = 2_000
+# Longest time limit a call may ask for, in seconds.
+CMD_TIMEOUT_MAX = 3_600
+
+MODEL_DOWN_MESSAGE = (
+    "The local model is unavailable: continue without qwen-local (use Bash/Read). "
+    "Do not rerun this command; its full output is in the log."
+)
+
+QWEN_RUN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "command": {
+            "type": "string",
+            "description": "The bash command line to run (pipes, && and redirections work).",
+        },
+        "instruction": {
+            "type": "string",
+            "description": (
+                "What to get from the output: a question to answer, or what to "
+                "extract, list or summarize."
+            ),
+        },
+        "cwd": {
+            "type": "string",
+            "description": "Folder to run the command in. Defaults to the project root.",
+        },
+        "timeout_s": {
+            "type": "integer",
+            "description": (
+                "Time limit in seconds, at most 3600 (default: QWEN_LOCAL_CMD_TIMEOUT, "
+                "600 unless set). When it runs out, the command's processes are ended "
+                "and the output so far is used."
+            ),
+        },
+        "think": {
+            "type": "boolean",
+            "description": "Turn on the local model's reasoning mode, for tasks that need analysis.",
+            "default": False,
+        },
+        "output_path": {
+            "type": "string",
+            "description": (
+                "Write the answer to this file instead of returning it; only its size "
+                "and a short sample come back. A relative path is taken from the "
+                "project root."
+            ),
+        },
+        "overwrite": {
+            "type": "boolean",
+            "description": "Replace output_path if it already exists.",
+            "default": False,
+        },
+    },
+    "required": ["command", "instruction"],
+    "additionalProperties": False,
+}
+
+QWEN_RUN_DESCRIPTION = (
+    "Run a shell command and get back only what you asked about its output, read by "
+    "a local model, instead of the full output. Prefer this over Bash when the output "
+    "is likely long (test suites, builds, logs, journalctl, docker logs, large "
+    "searches) and you are looking for something specific. Small outputs come back "
+    "as-is. The full output is saved to a log you can open to check the cited lines. "
+    "Runs in bash with the user's ~/.bashrc: put venv activation and exports in the "
+    "command itself; `cwd` defaults to the project root. With output_path, the result "
+    "is written to that file instead of returned. If the local model is unavailable, "
+    "the raw output is returned as Bash would; do not rerun the command."
+)
+
+
+def _command_timeout(timeout_s, default):
+    """The time limit to use: ``timeout_s`` (or ``default``) clamped to [1, CMD_TIMEOUT_MAX]."""
+    value = default if timeout_s is None else int(timeout_s)
+    return min(max(value, 1), CMD_TIMEOUT_MAX)
+
+
+def _command_cwd(cwd):
+    """The folder to run in, as an absolute path; the server's own folder by default.
+
+    Raises ``FileNotFoundError`` or ``NotADirectoryError`` naming the ``cwd``.
+    """
+    if not cwd:
+        return os.getcwd()
+    path = os.path.abspath(os.path.expanduser(cwd))
+    if not os.path.exists(path):
+        raise FileNotFoundError("cwd does not exist: {}".format(path))
+    if not os.path.isdir(path):
+        raise NotADirectoryError("cwd is not a directory: {}".format(path))
+    return path
+
+
+def _exit_label(result):
+    """``timeout``, ``cancelled`` or the exit code, with death by signal ``n`` as ``128+n``."""
+    if result.timed_out:
+        return "timeout"
+    if result.cancelled:
+        return "cancelled"
+    code = result.exit_code
+    return 128 - code if code < 0 else code
+
+
+def _nothing_written(target):
+    return " Nothing was written to {}.".format(target) if target else ""
+
+
+def _model_down_body(output, log, target):
+    """What Bash would have returned, behind a note that the local model is unavailable."""
+    message = MODEL_DOWN_MESSAGE + _nothing_written(target)
+    if len(output) <= OFFLINE_INLINE_MAX:
+        return message + "\n\n" + output
+    preview = output[:OFFLINE_PREVIEW]
+    if not preview.endswith("\n"):
+        preview += "\n"
+    return "{}\n\n{}[qwen-local: the first {} of {} characters; the full output is in {}]".format(
+        message, preview, OFFLINE_PREVIEW, len(output), log
+    )
+
+
+def _too_large_body(exc, cfg, log, target):
+    return (
+        "The output is too large for the local model: with its lines numbered it comes to "
+        "~{} estimated tokens, which would take {} parts of ~{}K tokens, more than the {} "
+        "allowed (QWEN_LOCAL_MAX_PARTS).{} Narrow the command (for example, filter it with "
+        "grep), or ask about part of the log (for example, grep or sed -n on it). The full "
+        "output is in {}"
+    ).format(
+        exc.est_tokens,
+        exc.parts_needed,
+        digest.CONSOLIDATE_PART_TOKENS // 1000,
+        max(cfg.max_parts, 1),
+        _nothing_written(target),
+        log,
+    )
+
+
+def _written_body(written, text):
+    return (
+        "Wrote {} lines ({} characters) to {}. The content was generated by the local "
+        "model and has not been reviewed. It begins:\n\n{}"
+    ).format(written["lines"], written["chars"], written["path"], writer.sample(text))
+
+
+def qwen_run(command, instruction, cwd=None, timeout_s=None, think=False, output_path=None,
+             overwrite=False, cancel=None):
+    """Run ``command`` and return the local model's answer to ``instruction`` about its output.
+
+    The cleaned output is saved whole to a log in the store. An empty or small
+    output (at most ``QWEN_LOCAL_RAW_MAX`` characters, without ``output_path``)
+    comes back as it is. Otherwise the model reads it; with ``output_path``
+    its answer goes to that file (checked before the command runs) and only a
+    sample comes back. With the model unavailable, the output comes back as
+    Bash would return it; material needing more than ``QWEN_LOCAL_MAX_PARTS``
+    parts is not read. Every run is recorded in ``runs.jsonl``.
+    """
+    cfg = config.load()
+    timeout_s = _command_timeout(timeout_s, cfg.cmd_timeout)
+    cwd = _command_cwd(cwd)
+    target = writer.check_target(output_path, overwrite=overwrite) if output_path else None
+    runs = store.Store(cfg.runs_dir)
+    runs.ensure()
+
+    result = run.execute(command, cwd=cwd, timeout_s=timeout_s, cancel=cancel)
+    output = result.output
+    log = runs.write_log(runs.new_id(), output)
+    header = {
+        "exit": _exit_label(result),
+        "source": "raw",
+        "log": log,
+        "lines": writer.count_lines(output),
+        "chars": len(output),
+        "tokens~": files.estimate_tokens(output),
+        "parts": None,
+        "written": None,
+        "note": None,
+    }
+    notes = ["output-truncated-64MiB"] if result.truncated else []
+
+    if result.cancelled:
+        header["source"], body = "none", "Cancelled."
+        notes.append("cancelled")
+    elif not output:
+        body = "(no output)" + _nothing_written(target)
+    elif len(output) <= max(cfg.raw_max, 0) and target is None:
+        body = output
+    else:
+        try:
+            answer = digest.consolidate(
+                output, instruction, cfg=cfg, think=think, long_output=target is not None,
+                cancel=cancel,
+            )
+        except digest.ModelUnavailable:
+            notes.append("local-model-unavailable")
+            body = _model_down_body(output, log, target)
+        except digest.TooLarge as exc:
+            header["source"] = "none"
+            notes.append("too-large")
+            body = _too_large_body(exc, cfg, log, target)
+        except digest.Cancelled:
+            header["source"], body = "none", "Cancelled."
+            notes.append("cancelled")
+        else:
+            header["source"], header["parts"] = "local-model", answer["parts"]
+            notes.extend(answer["warnings"])
+            if target is None:
+                body = answer["text"]
+            else:
+                written = writer.write_text(target, answer["text"])
+                header["written"] = written["path"]
+                body = _written_body(written, answer["text"])
+    header["note"] = "; ".join(notes) or None
+
+    runs.append_run({
+        "tool": "qwen_run",
+        "command": command,
+        "cwd": cwd,
+        "timeout_s": timeout_s,
+        "exit": header["exit"],
+        "duration_s": round(result.duration_s, 3),
+        "chars": len(output),
+        "parts": header["parts"],
+        "source": header["source"],
+        "note": header["note"],
+        "log": log,
+        "output_path": target,
+    })
+    return format_result(header, body)
+
+
+register(
+    "qwen_run",
+    QWEN_RUN_SCHEMA,
+    qwen_run,
+    QWEN_RUN_DESCRIPTION,
+    cancellable=True,
+)
 
 
 # --------------------------------------------------------------------------- #
