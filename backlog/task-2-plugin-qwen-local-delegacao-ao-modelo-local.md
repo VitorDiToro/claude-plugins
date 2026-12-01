@@ -16,38 +16,38 @@ SP-plans: ['docs/superpowers/plans/2026-12-01-qwen-local.md']
 ## Description
 
 Why: há um modelo local rodando num `llama-server` nesta máquina (API OpenAI, 128K de contexto).
-O Claude Code não consegue colocá-lo na lista `/model` sem passar a conta por um proxy, mas pode
-delegar tarefas a ele. Os objetivos, em ordem:
+O objetivo é gastar menos do limite de uso do Claude. O que mais consome tokens hoje é o Claude
+lendo logs, saídas longas de comandos e documentação longa local (repositório, man pages, PDF,
+LaTeX, coleções de `.md`). O plugin faz o modelo local ler esse material e devolver ao Claude só a
+resposta ao que ele procura. Programação continua com o Claude.
 
-1. Trabalho de segurança em alvos próprios ou autorizados: análise de segurança e de
-   infraestrutura, varredura de rede, análise de vulnerabilidades, exame de capturas e de saída
-   de ferramentas, análise de amostras locais. As varreduras repetitivas consomem muitos turnos
-   do Claude.
-2. Economizar o limite de uso do Claude em tarefas de texto (resumos de documentos longos,
-   escrita e revisão em PT-BR). Programação continua com o Claude.
+2026-12-01: o foco mudou. A primeira versão tinha como objetivo principal trabalho de segurança
+(validador de escopo, execução autônoma); o usuário decidiu abandonar essa parte e manter só a
+economia de tokens.
 
-Abordagem escolhida: plugin do Claude Code com servidor MCP + skill (opção C). A segurança é por
-consentimento e **melhor esforço** (decisão do usuário: manter parsing, assumir risco): para as
-ferramentas de rede que o validador reconhece, a execução autônoma só toca alvos dentro de um
-escopo único (global, só o usuário edita), com registro de tudo. Fora do escopo ou sob
-supervisão, o modelo planeja e o Claude executa pelo Bash com aprovação. O escopo limita a
-autonomia do modelo, nunca o usuário. O risco residual (comandos não reconhecidos podem alcançar
-a rede) está documentado no spec.
+Abordagem escolhida: plugin do Claude Code com servidor MCP + skill. A ferramenta principal roda
+o comando ela mesma e devolve a resposta do modelo local (escolha do usuário), sem filtrar
+comandos (o usuário aceitou o risco). Sem o modelo local no ar, o Claude segue como se o plugin
+não existisse.
 
 ## Acceptance Criteria
 
 - [ ] #1 O plugin instala pelo marketplace `ditoro-plugins` e o Claude Code sobe o servidor MCP sozinho
-- [ ] #2 O Claude consegue delegar uma pergunta e o processamento de arquivos grandes ao modelo local
-- [ ] #3 A execução autônoma checa o escopo global para as ferramentas de rede conhecidas, protege o host (escrita/sudo) e registra cada comando
-- [ ] #4 A skill orienta quando delegar e quando não (programação; ir além do escopo passa pelo usuário)
-- [ ] #5 O mesmo servidor MCP funciona no Codex, opencode ou Kilo
-- [ ] #6 Testes automáticos cobrem a validação de escopo, de alvo e a proteção do host
-- [ ] #7 Nenhum texto do plugin descreve o modelo com rótulos que acionem travas de outros agentes
+- [ ] #2 O Claude roda um comando pelo plugin e recebe só a resposta do modelo local, com o código de saída e o caminho da saída completa
+- [ ] #3 O Claude aponta arquivos ou pastas (texto, PDF, LaTeX, `.md`, documentos convertíveis) e recebe só a resposta, sem o conteúdo passar pelo contexto dele
+- [ ] #10 O Claude pede um resultado longo (resumo, tradução) e o modelo local o grava direto em arquivo, sem o texto passar pelo Claude
+- [ ] #4 Com o modelo local fora do ar, o Claude recebe o que receberia sem o plugin e não precisa rodar o comando de novo
+- [ ] #5 A skill orienta quando delegar, quando não (programação; conteúdo já no contexto) e a conferir as linhas citadas antes de agir
+- [ ] #6 Um documento de pré-requisitos lista as ferramentas usadas e recomendadas, e o status do plugin mostra o que falta
+- [ ] #7 O mesmo servidor MCP funciona no Codex, opencode ou Kilo, com tempos limite altos já documentados
+- [ ] #8 Testes automáticos cobrem execução, saída pequena, divisão em partes, conversão de arquivos e o modelo fora do ar
+- [ ] #9 Nenhum texto do plugin descreve o modelo com rótulos que acionem travas de outros agentes
 
 ## Implementation Steps
 
-1. Servidor MCP com as ferramentas de delegação (status, ask, read_files) e de execução autônoma.
-2. Validador: escopo em duas camadas, extração de alvo, proteção do host, limites e registro.
-3. Skill com as regras de delegação e de segurança.
-4. Empacotar como plugin, registrar no marketplace e documentar (bilíngue + outros agentes).
-5. Testar no Claude Code e num segundo agente.
+1. Remover a parte de segurança do código já feito.
+2. Ferramenta que roda o comando e entrega a resposta do modelo local, com registro.
+3. Leitura de pastas e de documentos convertíveis, com divisão em partes.
+4. Skill com as regras de delegação e de conferência.
+5. Empacotar como plugin, documentar pré-requisitos e outros agentes (bilíngue).
+6. Testar no Claude Code e num segundo agente.
