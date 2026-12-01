@@ -154,6 +154,19 @@ class ConsolidateTest(unittest.TestCase):
             digest.consolidate("a\n", "summarize", cfg=_cfg(fake.base_url), long_output=True)
         self.assertEqual(fake.requests[0][1]["max_tokens"], 16384)
 
+    def test_long_output_limit_only_on_final_request(self):
+        with FakeOpenAI(chat_response=_reply("ok")) as fake:
+            result = digest.consolidate(
+                TWO_PART_TEXT,
+                "summarize",
+                cfg=_cfg(fake.base_url),
+                long_output=True,
+                part_tokens=TWO_PART_BUDGET,
+            )
+        self.assertEqual(result["parts"], 2)
+        limits = [body["max_tokens"] for _, body in fake.requests]
+        self.assertEqual(limits, [4096, 4096, 16384])  # two parts, then the reduce
+
     def test_consolidate_multi_part_reduces(self):
         text = _lines(1, 60)
         budget = 60

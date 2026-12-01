@@ -29,7 +29,7 @@ CHAT_TIMEOUT = 3600
 
 # Output limits per request (max_tokens).
 CONSOLIDATE_MAX_TOKENS = 4096
-LONG_OUTPUT_MAX_TOKENS = 16384  # consolidate when the answer goes to a file
+LONG_OUTPUT_MAX_TOKENS = 16384  # consolidate's final answer when it goes to a file
 TRANSFORM_MAX_TOKENS = 60_000  # cap of 2 * part estimate + 1024
 
 
@@ -245,8 +245,11 @@ def consolidate(text, instruction, *, cfg, think=False, long_output=False,
     The lines are numbered (``L123: ``) and split into parts of ``part_tokens``.
     Every part gets the same instruction; with more than one part, a final
     request combines the partial answers, labelled with their line ranges.
-    ``long_output`` (the answer goes to a file) raises the output limit and
-    drops the request to be brief.
+    ``long_output`` (the answer goes to a file) drops the request to be brief
+    and raises the output limit of the request whose answer is the result: the
+    single part's, or the final join's. The per-part requests of a multi-part
+    run keep the normal limit, so the partial answers fit together in the
+    final request's context.
 
     Returns ``{"text", "parts", "warnings"}``; ``warnings`` notes any answer
     that hit the output limit. Raises :class:`TooLarge` before any request,
@@ -254,9 +257,10 @@ def consolidate(text, instruction, *, cfg, think=False, long_output=False,
     """
     parts = _checked_parts(number_lines(text), part_tokens, cfg, prefer_blank=False)
     total = len(parts)
-    max_tokens = LONG_OUTPUT_MAX_TOKENS if long_output else CONSOLIDATE_MAX_TOKENS
+    final_limit = LONG_OUTPUT_MAX_TOKENS if long_output else CONSOLIDATE_MAX_TOKENS
+    part_limit = final_limit if total == 1 else CONSOLIDATE_MAX_TOKENS
     system = CONSOLIDATE_SYSTEM + (LONG_RULE if long_output else BRIEF_RULE)
-    ask = dict(cfg=cfg, think=think, max_tokens=max_tokens, cancel=cancel)
+    ask = dict(cfg=cfg, think=think, cancel=cancel)
     warnings = []
 
     answers = []  # (label, answer)
@@ -264,10 +268,10 @@ def consolidate(text, instruction, *, cfg, think=False, long_output=False,
         lines = "lines {}-{}".format(first, _last_line(first, chunk))
         where = lines if total == 1 else "part {} of {}, {}".format(k, total, lines)
         user = "Instruction:\n{}\n\nMaterial ({}):\n{}".format(instruction, where, chunk)
-        answer, finish = _ask(system, user, **ask)
+        answer, finish = _ask(system, user, max_tokens=part_limit, **ask)
         if finish == "length":
             what = "the answer" if total == 1 else "part {} of {}".format(k, total)
-            warnings.append(_cut_short(what, max_tokens))
+            warnings.append(_cut_short(what, part_limit))
         answers.append((where, answer))
 
     if total == 1:
@@ -277,9 +281,9 @@ def consolidate(text, instruction, *, cfg, think=False, long_output=False,
     user = "Instruction:\n{}\n\n{}\n\n{}".format(
         instruction, REDUCE_INTRO.format(total=total), sections
     )
-    final, finish = _ask(system, user, **ask)
+    final, finish = _ask(system, user, max_tokens=final_limit, **ask)
     if finish == "length":
-        warnings.append(_cut_short("the combined answer", max_tokens))
+        warnings.append(_cut_short("the combined answer", final_limit))
     return {"text": final, "parts": total, "warnings": warnings}
 
 
