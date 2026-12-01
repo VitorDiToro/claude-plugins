@@ -15,6 +15,7 @@ import os
 import threading
 import time
 import unittest
+from unittest import mock
 
 import client
 import server
@@ -151,6 +152,35 @@ class ServeTest(unittest.TestCase):
                 self.assertTrue(self.out.wait_for(req_id, 2.0), "no response: client would hang")
                 response = next(r for r in self.out.responses if r.get("id") == req_id)
                 self.assertEqual(response["error"]["code"], -32603)
+
+
+    def response(self, req_id):
+        return next(r for r in self.out.responses if r.get("id") == req_id)
+
+    def test_non_object_params_inline_keeps_serving(self):
+        self._send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": "x"})
+        self._send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        self.assertTrue(self.out.wait_for(2, 2.0), "the server stopped answering")
+        self.assertEqual(self.response(1)["result"]["protocolVersion"], server.PROTOCOL_VERSION)
+        self.assertEqual(self.response(2)["result"], {})
+        self.assertTrue(self.serving.is_alive())
+
+    def test_error_in_inline_dispatch_answers_internal_error(self):
+        real_dispatch = server.dispatch
+
+        def dispatch(request, cancel=None):
+            if request.get("method") == "boom":
+                raise RuntimeError("boom")
+            return real_dispatch(request, cancel=cancel)
+
+        with mock.patch.object(server, "dispatch", side_effect=dispatch):
+            self._send({"jsonrpc": "2.0", "id": 1, "method": "boom"})
+            self._send({"jsonrpc": "2.0", "method": "boom"})  # a notification: no answer
+            self._send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            self.assertTrue(self.out.wait_for(2, 2.0), "the server stopped answering")
+        self.assertEqual(self.response(1)["error"]["code"], -32603)
+        self.assertIn("boom", self.response(1)["error"]["message"])
+        self.assertEqual(self.out.ids(), [1, 2])
 
 
 class ChatTest(unittest.TestCase):

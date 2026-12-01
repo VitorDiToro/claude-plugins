@@ -395,6 +395,24 @@ def _pandoc_version(binary):
     return tuple(int(n) for n in match.group(1).split(".")) if match else None
 
 
+PANDOC_NOTE = (
+    "pandoc runs with --sandbox, which needs pandoc 2.15 or later; with an older pandoc (or one "
+    "whose version cannot be read), .docx/.odt/.epub files are refused and .html/.rst files are "
+    "read as plain text"
+)
+
+
+def pandoc_status():
+    """The installed pandoc's ``version`` (or ``None``), its ``sandbox`` support and a ``note``."""
+    binary = shutil.which("pandoc")
+    version = _pandoc_version(binary) if binary else None
+    return {
+        "version": ".".join(map(str, version)) if version else None,
+        "sandbox": version is not None and version >= PANDOC_SANDBOX_VERSION,
+        "note": PANDOC_NOTE,
+    }
+
+
 def _pandoc_text(path):
     """Convert ``path`` with a sandboxed pandoc, or fall back when pandoc cannot be sandboxed."""
     binary = shutil.which("pandoc")
@@ -463,7 +481,7 @@ def _size(path):
 
 
 def load(paths, *, exclude=(), max_chars=None, cancel=None):
-    """Expand ``paths`` (leaving out ``exclude``) and convert each file; return a :class:`LoadResult`.
+    """Expand ``paths`` (without ``exclude``) and convert each file; return a :class:`LoadResult`.
 
     ``docs`` holds a :class:`Doc` per file read, in :func:`expand`'s order;
     ``skipped`` the ``(path, reason)`` of each file left out, sorted, so a

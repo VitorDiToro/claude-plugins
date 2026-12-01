@@ -361,7 +361,8 @@ class BoundTest(FilesTestBase):
         self.assertIn(path, str(caught.exception))
 
     def test_converted_text_counts_toward_the_bound(self):
-        self.fake_tool("pdftotext", "i=0; while [ $i -lt 300 ]; do echo 0123456789; i=$((i+1)); done")
+        self.fake_tool("pdftotext", "i=0; while [ $i -lt 300 ]; do echo 0123456789; "
+                                    "i=$((i+1)); done")
         self.only_fakes_on_path()
         first = self.write("a.pdf", b"%PDF-1.4 fake")
         self.write("b.pdf", b"%PDF-1.4 fake")

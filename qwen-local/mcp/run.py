@@ -50,12 +50,14 @@ stdout/stderr, decoded as UTF-8 with replacement and passed through
 
 # ESC-introduced sequences: CSI (colors, cursor moves, erase), OSC (window
 # title, hyperlinks; ended by BEL or ST), DCS/SOS/PM/APC strings, and the short
-# escapes such as ``ESC ( B`` (``tput sgr0``), ``ESC =`` or ``ESC 7``.
+# escapes such as ``ESC ( B`` (``tput sgr0``), ``ESC =`` or ``ESC 7``. An OSC or
+# DCS string never spans a line: one left unterminated loses only its
+# introducer, not the lines up to the next terminator.
 _ESCAPE_RE = re.compile(
     r"\x1b(?:"
     r"\[[0-?]*[ -/]*[@-~]"
-    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|[PX^_][^\x1b]*\x1b\\"
+    r"|\][^\x07\x1b\n]*(?:\x07|\x1b\\)"
+    r"|[PX^_][^\x1b\n]*\x1b\\"
     r"|[ -/]*[0-~]"
     r")"
 )

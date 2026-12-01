@@ -119,7 +119,8 @@ def dispatch(request, cancel=None):
     is_notification = "id" not in request
 
     if method == "initialize":
-        params = request.get("params") or {}
+        params = request.get("params")
+        params = params if isinstance(params, dict) else {}
         protocol = params.get("protocolVersion") or PROTOCOL_VERSION
         return _result(
             req_id,
@@ -132,6 +133,9 @@ def dispatch(request, cancel=None):
 
     if method == "notifications/initialized":
         return None
+
+    if method == "ping":
+        return _result(req_id, {})
 
     if method == "tools/list":
         tools = [
@@ -191,6 +195,15 @@ QWEN_STATUS_DESCRIPTION = (
 )
 
 
+def _prereqs():
+    """``prereqs.check()``, with pandoc's version and whether it can run sandboxed."""
+    report = prereqs.check()
+    for entry in report:
+        if entry["binary"] == "pandoc":
+            entry.update(files.pandoc_status())
+    return report
+
+
 def qwen_status():
     """Return a status snapshot of the local model server and the prerequisites."""
     cfg = config.load()
@@ -198,7 +211,7 @@ def qwen_status():
         "up": False,
         "base_url": cfg.base_url,
         "model": cfg.model,
-        "prereqs": prereqs.check(),
+        "prereqs": _prereqs(),
     }
 
     try:
@@ -219,6 +232,11 @@ register("qwen_status", QWEN_STATUS_SCHEMA, qwen_status, QWEN_STATUS_DESCRIPTION
 VERIFY_LINE = (
     "Read by the local model — verify the cited lines in the log before acting on them."
 )
+# transformar output cites no lines.
+TRANSFORM_VERIFY_LINE = (
+    "Written by the local model — spot-check a few passages of the written files before "
+    "relying on them."
+)
 
 
 def _header_value(value):
@@ -229,13 +247,13 @@ def _header_value(value):
     return text
 
 
-def format_result(header, body):
+def format_result(header, body, verify=VERIFY_LINE):
     """Return a tool result: a ``[qwen-local] key=value ...`` line, then ``body``.
 
     The pairs keep ``header``'s order, and keys whose value is ``None`` are
-    left out. When ``header["source"]`` is ``"local-model"``, a second line
-    says the answer is the local model's reading, to be verified. A blank
-    line separates the header from ``body``.
+    left out. When ``header["source"]`` is ``"local-model"``, a second line,
+    ``verify``, says the answer is the local model's work, to be checked. A
+    blank line separates the header from ``body``.
     """
     pairs = " ".join(
         "{}={}".format(key, _header_value(value))
@@ -244,7 +262,7 @@ def format_result(header, body):
     )
     lines = ["[qwen-local] " + pairs]
     if header.get("source") == "local-model":
-        lines.append(VERIFY_LINE)
+        lines.append(verify)
     return "\n".join(lines) + "\n\n" + body
 
 
@@ -451,9 +469,12 @@ def qwen_run(command, instruction, cwd=None, timeout_s=None, think=False, output
     output (at most ``QWEN_LOCAL_RAW_MAX`` characters, without ``output_path``)
     comes back as it is. Otherwise the model reads it; with ``output_path``
     its answer goes to that file (checked before the command runs) and only a
-    sample comes back. With the model unavailable, the output comes back as
-    Bash would return it; material needing more than ``QWEN_LOCAL_MAX_PARTS``
-    parts is not read. Every run is recorded in ``runs.jsonl``.
+    sample comes back. Without ``output_path``, an answer at least as long as
+    an output of up to ``OFFLINE_INLINE_MAX`` characters gives way to the
+    output itself. With the model unavailable, the output comes back as Bash
+    would return it; material needing more than ``QWEN_LOCAL_MAX_PARTS`` parts
+    (or over ``digest.char_bound``) is not read. Every run is recorded in
+    ``runs.jsonl``.
     """
     cfg = config.load()
     timeout_s = _command_timeout(timeout_s, cfg.cmd_timeout)
@@ -515,9 +536,14 @@ def qwen_run(command, instruction, cwd=None, timeout_s=None, think=False, output
             header["source"], body = "none", "Cancelled."
             notes.append("cancelled")
         else:
-            header["source"], header["parts"] = "local-model", answer["parts"]
-            notes.extend(answer["warnings"])
-            body = _answer_body(answer["text"], target, header, notes)
+            if target is None and len(output) <= OFFLINE_INLINE_MAX \
+                    and len(answer["text"]) >= len(output):
+                notes.append("answer-not-shorter")  # the output itself costs Claude less
+                body = output
+            else:
+                header["source"], header["parts"] = "local-model", answer["parts"]
+                notes.extend(answer["warnings"])
+                body = _answer_body(answer["text"], target, header, notes)
     header["note"] = "; ".join(notes) or None
 
     runs.append_run({
@@ -1074,7 +1100,8 @@ def qwen_read_files(paths, instruction, think=False, output_path=None, mode="con
         "files": [doc.path for doc in docs],
         "skipped": [list(pair) for pair in loaded.skipped],
     })
-    return format_result(header, body)
+    verify = VERIFY_LINE if mode == "consolidar" else TRANSFORM_VERIFY_LINE
+    return format_result(header, body, verify)
 
 
 register(
@@ -1148,7 +1175,13 @@ def serve(stdin=None, stdout=None):
                     if target is not None and call.request_id == target:
                         call.cancel.set()
             else:
-                response = dispatch(request)
+                try:
+                    response = dispatch(request)
+                except Exception as exc:  # a malformed message must not end the loop
+                    response = None
+                    if "id" in request:
+                        response = _error(request.get("id"), INTERNAL_ERROR,
+                                          f"{type(exc).__name__}: {exc}")
                 if response is not None:
                     write(response)
     finally:

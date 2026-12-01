@@ -438,6 +438,16 @@ class TransformTest(ReadFilesTestBase):
         self.assertEqual((entry["mode"], entry["output_path"], entry["written"]),
                          ("transformar", self.out, [out_a, out_b]))
 
+    def test_transform_result_says_to_spot_check(self):
+        self.fake(chat_response=_upper)
+        a = self.write("docs/a.md", "alpha\n")
+        for paths, output in (([a], os.path.join(self.root, "a-upper.md")), ([self.docs], None)):
+            with self.subTest(paths=paths):
+                result = self.transform(paths, output)
+                self.assertEqual(result.split("\n")[1], server.TRANSFORM_VERIFY_LINE)
+                self.assertIn("spot-check", server.TRANSFORM_VERIFY_LINE)
+                self.assertNotIn("cited lines", result)
+
     def test_transformar_single_file_to_file(self):
         self.fake(chat_response=_upper)
         a = self.write("docs/a.md", "alpha\n")

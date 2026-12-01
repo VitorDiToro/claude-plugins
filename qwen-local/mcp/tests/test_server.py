@@ -8,6 +8,7 @@ Run with::
 import json
 import os
 import socket
+import tempfile
 import unittest
 from contextlib import contextmanager
 
@@ -54,6 +55,17 @@ class ToolListTest(unittest.TestCase):
         self.assertEqual(names, {"qwen_status", "qwen_run", "qwen_read_files"})
 
 
+class DispatchTest(unittest.TestCase):
+    def test_ping_answers_empty_result(self):
+        response = server.dispatch({"jsonrpc": "2.0", "id": 3, "method": "ping"})
+        self.assertEqual(response, {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+    def test_initialize_with_non_object_params(self):
+        response = server.dispatch({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                    "params": "x"})
+        self.assertEqual(response["result"]["protocolVersion"], server.PROTOCOL_VERSION)
+
+
 class StatusTest(unittest.TestCase):
     def test_status_up(self):
         with FakeOpenAI(models=["qwen3.6"]) as fake:
@@ -79,6 +91,33 @@ class StatusTest(unittest.TestCase):
         self.assertIn("serve.sh", json.dumps(result))
         self.assertNotIn("context", result)
         self.assertIn("pdftotext", {p["binary"] for p in result["prereqs"]})
+
+
+class StatusPandocTest(unittest.TestCase):
+    def pandoc_entry(self, version_line):
+        """qwen_status's pandoc entry with a fake pandoc (or none, for ``None``) alone on PATH."""
+        with tempfile.TemporaryDirectory() as bindir:
+            if version_line is not None:
+                pandoc = os.path.join(bindir, "pandoc")
+                with open(pandoc, "w", encoding="utf-8") as handle:
+                    handle.write('#!/bin/sh\necho "{}"\n'.format(version_line))
+                os.chmod(pandoc, 0o755)
+            with env(PATH=bindir, QWEN_LOCAL_URL="http://127.0.0.1:{}".format(_closed_port())):
+                result = server.qwen_status()
+        return next(p for p in result["prereqs"] if p["binary"] == "pandoc")
+
+    def test_status_reports_pandoc_version_and_sandbox(self):
+        for line, version, sandbox in (("pandoc 2.14.2", "2.14.2", False),
+                                       ("pandoc 3.1.11", "3.1.11", True),
+                                       ("something else", None, False),
+                                       (None, None, False)):
+            with self.subTest(line=line):
+                entry = self.pandoc_entry(line)
+                self.assertEqual((entry["installed"], entry["version"], entry["sandbox"]),
+                                 (line is not None, version, sandbox))
+                self.assertIn("2.15", entry["note"])
+                self.assertIn(".docx/.odt/.epub", entry["note"])
+                self.assertIn("refused", entry["note"])
 
 
 class ContextSizeTest(unittest.TestCase):

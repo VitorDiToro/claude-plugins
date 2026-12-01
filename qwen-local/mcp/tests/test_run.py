@@ -210,6 +210,13 @@ class CleanTest(unittest.TestCase):
         self.assertEqual(run.clean("10%\r100%\r\nnext\n"), "100%\nnext\n")
         self.assertEqual(run.clean("one\ttab\nkept\n"), "one\ttab\nkept\n")
 
+    def test_unterminated_string_escape_keeps_later_lines(self):
+        osc = run.clean("start \x1b]8;;http://x\nERROR: important\n...more\x1b\\ end")
+        self.assertIn("\nERROR: important\n", osc)
+        self.assertEqual(osc.count("\n"), 2)
+        dcs = run.clean("a \x1bPq\nERROR: kept\n\x1b\\ b")
+        self.assertIn("\nERROR: kept\n", dcs)
+
 
 def _kill_quietly(pid):
     """Last-resort cleanup so a failing test never leaves its ``sleep`` behind."""

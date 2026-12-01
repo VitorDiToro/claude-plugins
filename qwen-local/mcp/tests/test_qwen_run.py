@@ -162,6 +162,30 @@ class QwenRunTest(QwenRunTestBase):
         self.assertIn("L1234: 1234\n", user)
         self.assertIn("which line says 1234?", user)
 
+    def test_answer_not_shorter_returns_output(self):
+        fake = self.fake(chat_response=_reply("x" * 9000))
+        result = self.qwen_run("seq 1 2000")  # 8893 characters
+        header = _header(result)
+        self.assertEqual((header["source"], header["note"]), ("raw", "answer-not-shorter"))
+        self.assertNotIn("parts", header)
+        self.assertEqual(_body(result), _seq(1, 2000))
+        self.assertNotIn(server.VERIFY_LINE, result)
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(self.records()[-1]["source"], "raw")
+        self.assertEqual(self.records()[-1]["note"], "answer-not-shorter")
+
+    def test_long_answer_kept_over_30k_or_with_output_path(self):
+        fake = self.fake(chat_response=_reply("x" * 40_000))
+        result = self.qwen_run("seq 1 7000")  # 33 893 characters: over the inline limit
+        self.assertEqual(_header(result)["source"], "local-model")
+        self.assertEqual(_body(result), "x" * 40_000)
+        fake.set_chat_response(_reply("x" * 9000))
+        target = os.path.join(self.work, "out.md")
+        result = self.qwen_run("seq 1 2000", output_path=target)
+        self.assertEqual(_header(result)["written"], target)
+        with open(target, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "x" * 9000)
+
     def test_model_warning_goes_to_note(self):
         self.fake(chat_response=_reply(ANSWER, finish_reason="length"))
         result = self.qwen_run("seq 1 5000")
@@ -485,6 +509,12 @@ class FormatResultTest(unittest.TestCase):
             "Read by the local model — verify the cited lines in the log before acting on them.\n"
             "\nanswer",
         )
+
+    def test_local_model_verify_line_can_be_replaced(self):
+        text = server.format_result({"source": "local-model"}, "x", verify="Spot-check it.")
+        self.assertEqual(text, "[qwen-local] source=local-model\nSpot-check it.\n\nx")
+        self.assertEqual(server.format_result({"source": "raw"}, "x", verify="Spot-check it."),
+                         "[qwen-local] source=raw\n\nx")
 
     def test_none_values_are_left_out_and_spaces_quoted(self):
         text = server.format_result(
