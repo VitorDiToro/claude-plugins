@@ -429,6 +429,33 @@ class SensitiveTest(unittest.TestCase):
             self.assertTrue(files.is_sensitive(os.path.join(tmp, ".ssh", "known_hosts")))
             self.assertFalse(files.is_sensitive(os.path.join(tmp, "notes.txt")))
 
+    def test_denylist_entries(self):
+        home_entries = (
+            ".claude.json", ".kube/config", ".docker/config.json", ".npmrc", ".pypirc",
+            ".pgpass", ".my.cnf", ".vault-token", ".bash_history", ".zsh_history",
+            ".local/share/keyrings/login.keyring", ".password-store/email/me.gpg",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                for rel in home_entries:
+                    with self.subTest(home=rel):
+                        self.assertTrue(files.is_sensitive(os.path.join(home, rel)))
+                    with self.subTest(elsewhere=rel):  # e.g. a copy of a home folder
+                        self.assertTrue(files.is_sensitive(os.path.join(tmp, "backup", rel)))
+                project = os.path.join(tmp, "project")
+                for rel in (".mcp.json", "infra/prod.tfstate", "infra/prod.tfstate.backup",
+                            "keys/id_rsa", "keys/id_rsa.pub", "id_dsa", "id_ecdsa",
+                            "keys/id_ed25519", "keys/id_ed25519.pub", ".netrc", "db.secret",
+                            "aws-credentials.txt"):
+                    with self.subTest(refused=rel):
+                        self.assertTrue(files.is_sensitive(os.path.join(project, rel)))
+                for rel in ("id_mapping.csv", "src/id_utils.py", "config.json",
+                            "docker/config.json", "keyrings/notes.md", "share/keyrings.md",
+                            "state.tf", "docs/mcp.md"):
+                    with self.subTest(allowed=rel):
+                        self.assertFalse(files.is_sensitive(os.path.join(project, rel)))
+
     def test_is_sensitive_resolves_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, ".env")

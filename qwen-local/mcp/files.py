@@ -35,21 +35,41 @@ import prereqs
 # request inside the context budget, so a coarse estimate is sufficient.
 _CHARS_PER_TOKEN = 3.5
 
-# Paths that must never be read. Entries that look like directories (``~/...``)
-# deny that directory and everything under it; the remaining entries are glob
-# patterns matched against the whole resolved path and against every path
-# component. All matching is case-insensitive.
+# Paths that must never be read, nor written to. A home entry (``~/...``)
+# denies that file or folder and everything under it, and also its names
+# (``.ssh``; ``.docker/config.json``, one after the other) wherever they sit in
+# a path, as in a copy of a home folder. The other entries are glob patterns
+# matched against every component of the path. Paths are resolved first, and
+# all matching is case-insensitive.
 SENSITIVE_DENYLIST = (
     "~/.ssh",
     "~/.gnupg",
     "~/.aws",
     "~/.config",
     "~/.claude",
+    "~/.claude.json",
     "~/.codex",
+    "~/.kube",
+    "~/.docker/config.json",
+    "~/.npmrc",
+    "~/.pypirc",
+    "~/.pgpass",
+    "~/.my.cnf",
+    "~/.vault-token",
+    "~/.bash_history",
+    "~/.zsh_history",
+    "~/.local/share/keyrings",
+    "~/.password-store",
     ".env*",
+    ".mcp.json",
     "*.pem",
     "*.key",
-    "id_*",
+    "*.tfstate",
+    "*.tfstate.backup",
+    "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
+    "id_ed25519*",
     ".netrc",
     "*credentials*",
     "*secret*",
@@ -117,8 +137,17 @@ def estimate_tokens(text):
     return int(len(text) / _CHARS_PER_TOKEN)
 
 
+def _holds_run(components, names):
+    """Whether ``components`` holds the glob patterns ``names`` one after the other, anywhere."""
+    width = len(names)
+    return any(
+        all(fnmatch.fnmatchcase(c, name) for c, name in zip(components[i : i + width], names))
+        for i in range(len(components) - width + 1)
+    )
+
+
 def is_sensitive(path):
-    """True if ``path`` hits the sensitive-file denylist (case-insensitive).
+    """True if ``path`` hits :data:`SENSITIVE_DENYLIST` (case-insensitive).
 
     ``path`` is resolved with :func:`os.path.realpath` first, so a symlink
     cannot hide a denied target.
@@ -126,21 +155,14 @@ def is_sensitive(path):
     lowered = os.path.realpath(path).lower()
     components = [c for c in lowered.split(os.sep) if c]
     for entry in SENSITIVE_DENYLIST:
-        if entry.startswith("~") or os.sep in entry:
-            # Directory entry: deny the expanded directory and anything beneath
-            # it, wherever the user's home happens to be.
+        names = [entry.lower()]
+        if entry.startswith("~/"):
+            # The entry itself, and anything beneath it, wherever the home is.
             base = os.path.realpath(os.path.expanduser(entry)).lower()
             if lowered == base or lowered.startswith(base + os.sep):
                 return True
-        # Match the entry's final component (a glob) against the whole resolved
-        # path and against every path component, so e.g. a ``.ssh`` directory or
-        # an ``id_rsa`` file is refused no matter where it sits.
-        pattern = os.path.basename(entry.rstrip("/")).lstrip("~").lower()
-        if not pattern:
-            continue
-        if fnmatch.fnmatchcase(lowered, pattern):
-            return True
-        if any(fnmatch.fnmatchcase(c, pattern) for c in components):
+            names = entry[2:].lower().split("/")
+        if _holds_run(components, names):
             return True
     return False
 
