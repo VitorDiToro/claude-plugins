@@ -11,6 +11,9 @@ This module provides:
 - :func:`serve`, the stdio loop, which runs each ``tools/call`` in its own
   thread and honors ``notifications/cancelled``.
 
+Run as a script, it first removes logs older than seven days from the
+``.qwen-local/`` store (:meth:`store.Store.prune`), then serves.
+
 Standard library only.
 """
 
@@ -23,6 +26,7 @@ import client
 import config
 import files
 import prereqs
+import store
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "qwen-local", "version": "1.0.0"}
@@ -375,4 +379,5 @@ def serve(stdin=None, stdout=None):
 
 
 if __name__ == "__main__":
+    store.Store(config.load().runs_dir).prune()
     serve()

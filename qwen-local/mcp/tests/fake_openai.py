@@ -63,6 +63,9 @@ class _Handler(BaseHTTPRequestHandler):
             request = {}
         ctrl.requests.append((self.path, request))
         if self.path.rstrip("/") == "/v1/chat/completions":
+            if ctrl.chat_status != 200:
+                self._send_json(ctrl.chat_status, {"error": {"message": "unavailable"}})
+                return
             self._send_json(200, ctrl.next_chat_response(request))
         else:
             self._send_json(404, {"error": {"message": "not found"}})
@@ -90,11 +93,17 @@ class FakeOpenAI:
     n_ctx:
         context window reported as ``meta.n_ctx`` of each ``/v1/models`` entry,
         as llama-server does; omitted when ``None``.
+    chat_status:
+        HTTP status for ``/v1/chat/completions`` (set to e.g. 500 to simulate a
+        model error). The request is still recorded. It is read per request, so
+        a test may change ``chat_status`` between requests.
     """
 
-    def __init__(self, models=("qwen3.6",), chat_response=None, models_status=200, n_ctx=None):
+    def __init__(self, models=("qwen3.6",), chat_response=None, models_status=200, n_ctx=None,
+                 chat_status=200):
         self.models = list(models)
         self.models_status = models_status
+        self.chat_status = chat_status
         self.n_ctx = n_ctx
         self._chat_response = chat_response
         self.requests = []  # recorded [(path, parsed_body), ...]
@@ -134,7 +143,10 @@ class FakeOpenAI:
     def start(self):
         self._server = _Server(("127.0.0.1", 0), _Handler)
         self._server.controller = self
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # A short poll interval keeps stop() (shutdown waits for one poll) fast.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
         self._thread.start()
         return self
 
