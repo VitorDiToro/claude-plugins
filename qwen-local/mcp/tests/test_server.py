@@ -14,6 +14,7 @@ from contextlib import contextmanager
 
 import client
 import config
+import files
 import server
 from fake_openai import FakeOpenAI
 
@@ -96,6 +97,8 @@ class StatusTest(unittest.TestCase):
 class StatusPandocTest(unittest.TestCase):
     def pandoc_entry(self, version_line):
         """qwen_status's pandoc entry with a fake pandoc (or none, for ``None``) alone on PATH."""
+        files._pandoc_version.cache_clear()  # cached per path; a temp path may come back
+        self.addCleanup(files._pandoc_version.cache_clear)
         with tempfile.TemporaryDirectory() as bindir:
             if version_line is not None:
                 pandoc = os.path.join(bindir, "pandoc")
