@@ -253,6 +253,21 @@ class ConsolidateTest(ReadFilesTestBase):
         entry = self.records()[-1]
         self.assertEqual((entry["output_path"], entry["written"]), (target, [target]))
 
+    def test_empty_reply_lists_files_and_keeps_plugin(self):
+        self.fake(chat_response=_reply("", "length"))
+        a = self.write("docs/a.md", "CONTENT_MARKER\n")
+        target = os.path.join(self.out, "summary.md")
+        result = server.qwen_read_files([a], "summarize", think=True, output_path=target)
+        header, body = _header(result), _body(result)
+        self.assertEqual((header["source"], header["note"]), ("none", "local-model-empty-reply"))
+        self.assertIn("{}: 1 lines, 15 characters".format(a), body)
+        self.assertIn("still available", body)
+        self.assertIn("think=false", body)
+        self.assertIn("Nothing was written to {}".format(target), body)
+        self.assertNotIn("continue without qwen-local", body)
+        self.assertNotIn("CONTENT_MARKER", body)
+        self.assertFalse(os.path.exists(target))
+
     def test_output_path_model_down_writes_nothing(self):
         a = self.write("docs/a.md", "alpha\n")
         target = os.path.join(self.out, "summary.md")
@@ -538,6 +553,37 @@ class TransformTest(ReadFilesTestBase):
         self.assertIn(out_b, body)
         self.assertIn("1 of 2", body)
         self.assertEqual(self.records()[-1]["written"], [out_a])
+
+    def test_empty_reply_writes_nothing(self):
+        self.fake(chat_response=_reply("", "length"))
+        a = self.write("docs/a.md", "alpha\n")
+        target = os.path.join(self.root, "a-upper.md")
+        result = self.transform([a], target, think=True)
+        header, body = _header(result), _body(result)
+        self.assertEqual((header["source"], header["note"]), ("none", "local-model-empty-reply"))
+        self.assertFalse(os.path.exists(target))
+        self.assertIn("{}: 1 lines, 6 characters".format(a), body)
+        self.assertIn("still available", body)
+        self.assertNotIn("written", header)
+
+    def test_empty_reply_midway_keeps_completed_files(self):
+        fake = None
+
+        def first_then_empty(request):
+            return _upper(request) if len(fake.requests) == 1 else _reply("", "length")
+
+        fake = self.fake(chat_response=first_then_empty)
+        a, b = self.two_docs()
+        result = self.transform()
+        out_a, out_b = os.path.join(self.out, "a.md"), os.path.join(self.out, "sub", "b.md")
+        self.assertEqual(self.read(out_a), "ALPHA\n")
+        self.assertFalse(os.path.exists(out_b))
+        header, body = _header(result), _body(result)
+        self.assertEqual((header["source"], header["note"]),
+                         ("local-model", "local-model-empty-reply"))
+        self.assertIn("empty answer", body)
+        self.assertIn("still available", body)
+        self.assertIn("- {} (to {})".format(b, out_b), body)
 
     def test_pending_listing_capped(self):
         fake = None

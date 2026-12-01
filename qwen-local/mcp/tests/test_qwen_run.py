@@ -206,6 +206,31 @@ class QwenRunTest(QwenRunTestBase):
         self.assertNotIn("PARTIAL-ANSWER", result)
         self.assertIn(header["log"], _body(result))
 
+    def test_empty_reply_returns_output_and_keeps_plugin(self):
+        fake = self.fake(chat_response=_reply("", finish_reason="length"))
+        result = self.qwen_run("seq 1 3000", think=True)
+        header, body = _header(result), _body(result)
+        self.assertEqual((header["source"], header["note"]), ("raw", "local-model-empty-reply"))
+        self.assertIn(_seq(1, 3000), body)
+        self.assertIn("empty answer", body)
+        self.assertIn("still available", body)
+        self.assertIn("think=false", body)
+        self.assertIn("Do not rerun this command", body)
+        self.assertNotIn("continue without qwen-local", body)
+        self.assertNotIn(server.VERIFY_LINE, result)
+        self.assertEqual(fake.requests[0][1]["max_tokens"],
+                         digest.CONSOLIDATE_MAX_TOKENS + digest.THINK_ALLOWANCE)
+        self.assertEqual(self.records()[-1]["note"], "local-model-empty-reply")
+
+    def test_empty_reply_with_output_path_writes_nothing(self):
+        self.fake(chat_response=_reply("   \n"))
+        target = os.path.join(self.work, "out.md")
+        result = self.qwen_run("seq 1 3000", output_path=target)
+        self.assertEqual(_header(result)["note"], "local-model-empty-reply")
+        self.assertNotIn("written", _header(result))
+        self.assertIn("Nothing was written to {}".format(target), result)
+        self.assertFalse(os.path.exists(target))
+
     def test_model_http_error_falls_back(self):
         self.fake(chat_status=500)
         result = self.qwen_run("seq 1 3000")

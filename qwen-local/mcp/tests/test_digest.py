@@ -427,6 +427,92 @@ class FailureTest(unittest.TestCase):
                 digest.consolidate("a\n", "x", cfg=_cfg("http://unused"))
 
 
+class EmptyReplyTest(unittest.TestCase):
+    """A reply with no text for material that has some: thinking used up the budget."""
+
+    NO_CONTENT = {"choices": [{"message": {"role": "assistant"}, "finish_reason": "length"}]}
+
+    def test_empty_reply_is_its_own_unavailable(self):
+        self.assertTrue(issubclass(digest.EmptyReply, digest.ModelUnavailable))
+        for reply in (_reply("", "length"), _reply(" \n\t"), self.NO_CONTENT):
+            with self.subTest(reply=reply):
+                with FakeOpenAI(chat_response=reply) as fake:
+                    with self.assertRaises(digest.EmptyReply):
+                        digest.consolidate("a\n", "x", cfg=_cfg(fake.base_url))
+                    with self.assertRaises(digest.EmptyReply):
+                        digest.transform("a\n", "x", cfg=_cfg(fake.base_url))
+
+    def test_empty_partial_never_reaches_the_reduce(self):
+        for empty_part in (1, 2):
+            with self.subTest(empty_part=empty_part):
+                with FakeOpenAI() as fake:
+                    fake.set_chat_response(lambda request: _reply(
+                        "" if len(fake.requests) == empty_part else "L1: line 1"
+                    ))
+                    with self.assertRaises(digest.EmptyReply):
+                        digest.consolidate(TWO_PART_TEXT, "x", cfg=_cfg(fake.base_url),
+                                           part_tokens=TWO_PART_BUDGET)
+                self.assertEqual(len(fake.requests), empty_part)  # no reduce request
+
+    def test_empty_reduce_raises(self):
+        with FakeOpenAI() as fake:
+            fake.set_chat_response(lambda request: _reply("" if len(fake.requests) == 3 else "p"))
+            with self.assertRaises(digest.EmptyReply):
+                digest.consolidate(TWO_PART_TEXT, "x", cfg=_cfg(fake.base_url),
+                                   part_tokens=TWO_PART_BUDGET)
+        self.assertEqual(len(fake.requests), 3)
+
+    def test_empty_part_of_a_transform_raises(self):
+        text = "para one\n\npara two\n\npara three\n"
+        with FakeOpenAI() as fake:
+            fake.set_chat_response(lambda request: _reply("" if len(fake.requests) == 2 else "T"))
+            with self.assertRaises(digest.EmptyReply):
+                digest.transform(text, "translate", cfg=_cfg(fake.base_url), part_tokens=4)
+        self.assertEqual(len(fake.requests), 2)
+
+    def test_blank_part_may_come_back_empty(self):
+        text = "aaaa\n" + "\n" * 10 + "bbbb\n"
+
+        def upper(request):
+            chunk = _user(("", request)).split(":\n", 2)[2]
+            return _reply(chunk.upper() if chunk.strip() else "")
+
+        with FakeOpenAI(chat_response=upper) as fake:
+            result = digest.transform(text, "upper-case", cfg=_cfg(fake.base_url), part_tokens=2)
+        blank = [r for r in fake.requests if not _user(r).split(":\n", 2)[2].strip()]
+        self.assertTrue(blank)
+        self.assertEqual(result["text"], text.upper())
+
+
+class ThinkAllowanceTest(unittest.TestCase):
+    def test_constant(self):
+        self.assertEqual(digest.THINK_ALLOWANCE, 8192)
+
+    def test_consolidate_requests_get_the_allowance(self):
+        with FakeOpenAI(chat_response=_reply("ok")) as fake:
+            digest.consolidate("a\n", "x", cfg=_cfg(fake.base_url), think=True)
+            digest.consolidate("a\n", "x", cfg=_cfg(fake.base_url), think=True, long_output=True)
+            digest.consolidate(TWO_PART_TEXT, "x", cfg=_cfg(fake.base_url), think=True,
+                               part_tokens=TWO_PART_BUDGET)
+            digest.consolidate("a\n", "x", cfg=_cfg(fake.base_url))
+        limits = [body["max_tokens"] for _, body in fake.requests]
+        self.assertEqual(limits, [4096 + 8192, 16384 + 8192] + [4096 + 8192] * 3 + [4096])
+
+    def test_transform_requests_get_the_allowance(self):
+        text = "x" * 105_000 + "\n"  # capped at 60 000 without thinking
+        with FakeOpenAI(chat_response=_reply("y")) as fake:
+            digest.transform("para one\n", "x", cfg=_cfg(fake.base_url), think=True)
+            digest.transform(text, "x", cfg=_cfg(fake.base_url), think=True)
+        limits = [body["max_tokens"] for _, body in fake.requests]
+        self.assertEqual(limits, [2 * files.estimate_tokens("para one\n") + 1024 + 8192,
+                                  60_000 + 8192])
+
+    def test_cut_short_warning_names_the_limit_sent(self):
+        with FakeOpenAI(chat_response=_reply("cut", "length")) as fake:
+            result = digest.consolidate("a\n", "x", cfg=_cfg(fake.base_url), think=True)
+        self.assertIn(str(4096 + 8192), result["warnings"][0])
+
+
 class CalibrationTest(unittest.TestCase):
     def test_calibrated_split_for_digit_heavy_text(self):
         text = _digits(1, 2000)

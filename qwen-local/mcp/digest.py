@@ -19,8 +19,9 @@ falls back to ``files.estimate_tokens``. Material needing more than
 part the server still refuses as too long for its context is split in two and
 sent again; if that takes more than ``cfg.max_parts`` parts, :class:`TooLarge`
 is raised. Any other model failure, in any part, raises
-:class:`ModelUnavailable` and nothing partial is returned. A cancelled call
-raises :class:`Cancelled`.
+:class:`ModelUnavailable` and nothing partial is returned; a reply with no
+text for material that has some raises :class:`EmptyReply`, its subclass. A
+cancelled call raises :class:`Cancelled`.
 """
 
 import client
@@ -37,6 +38,10 @@ CHAT_TIMEOUT = 3600
 CONSOLIDATE_MAX_TOKENS = 4096
 LONG_OUTPUT_MAX_TOKENS = 16384  # consolidate's final answer when it goes to a file
 TRANSFORM_MAX_TOKENS = 60_000  # cap of 2 * part estimate + 1024
+# Added to every request's max_tokens with ``think``: the reasoning counts
+# against max_tokens. A part (72K tokens at most) plus 16K of answer plus this
+# still fits a 128K context.
+THINK_ALLOWANCE = 8192
 
 # Measuring the material with the server's tokenizer (``client.tokenize``).
 MEASURE_WHOLE_MAX = 1_000_000  # characters measured in one request (1 MB)
@@ -47,6 +52,15 @@ SAFETY_FACTOR = 0.9  # parts hold 90% of their tokens at the measured ratio
 
 class ModelUnavailable(Exception):
     """The local model could not be reached, or failed partway: there is no result."""
+
+
+class EmptyReply(ModelUnavailable):
+    """The model answered with no text for material that has some: there is no result.
+
+    Usually its reasoning (``think``) used the whole output budget. The
+    model is up, so the plugin can still be used (without ``think``, or with a
+    narrower request).
+    """
 
 
 class Cancelled(Exception):
@@ -297,13 +311,19 @@ def check_transform(text, *, cfg, part_tokens=TRANSFORM_PART_TOKENS):
 # --------------------------------------------------------------------------- #
 # Model calls                                                                 #
 # --------------------------------------------------------------------------- #
-def _ask(system, user, *, cfg, think, max_tokens, cancel):
+def _limit(max_tokens, think):
+    """``max_tokens`` for a request, with :data:`THINK_ALLOWANCE` added when ``think``."""
+    return max_tokens + THINK_ALLOWANCE if think else max_tokens
+
+
+def _ask(system, user, *, cfg, think, max_tokens, cancel, allow_empty=False):
     """Send one request to the model; return ``(text, finish_reason)``.
 
     Raises :class:`Cancelled` if ``cancel`` is set before or during the
     request, ``client.QwenContextExceeded`` if the server refuses it as too
-    long for its context, and :class:`ModelUnavailable` on any other failure,
-    including a reply without text.
+    long for its context, :class:`EmptyReply` when the reply has no text (no
+    ``content``, or only whitespace) unless ``allow_empty`` (the material
+    itself is blank), and :class:`ModelUnavailable` on any other failure.
     """
     if cancel is not None and cancel.is_set():
         raise Cancelled("cancelled by the client")
@@ -325,9 +345,15 @@ def _ask(system, user, *, cfg, think, max_tokens, cancel):
     except Exception as exc:  # any model error means "behave as if the plugin did not exist"
         raise ModelUnavailable("the local model request failed: {}".format(exc)) from exc
     message = reply.get("message") if isinstance(reply, dict) else None
-    text = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(message, dict):
+        raise ModelUnavailable("the local model sent a reply without a message")
+    text = message.get("content")
+    text = "" if text is None else text  # no content at all counts as empty
     if not isinstance(text, str):
-        raise ModelUnavailable("the local model sent a reply without text")
+        raise ModelUnavailable("the local model sent a reply whose content is not text")
+    if not text.strip() and not allow_empty:
+        raise EmptyReply("the local model returned an empty answer (finish_reason {})".format(
+            reply.get("finish_reason")))
     return text, reply.get("finish_reason")
 
 
@@ -378,7 +404,8 @@ def consolidate(text, instruction, *, cfg, think=False, long_output=False,
     join's: its prompt asks for the full text instead of a brief one, and its
     output limit is raised. The per-part requests of a multi-part run keep the
     concise prompt and the normal limit, so the partial answers fit together
-    in the final request's context.
+    in the final request's context. With ``think``, every request's limit gets
+    :data:`THINK_ALLOWANCE` more.
 
     Returns ``{"text", "parts", "warnings"}``; ``warnings`` notes any answer
     that hit the output limit. Raises :class:`TooLarge` (before any model
@@ -388,8 +415,8 @@ def consolidate(text, instruction, *, cfg, think=False, long_output=False,
     """
     material = number_lines(text)
     parts, ratio = _plan(material, part_tokens, cfg, prefer_blank=False)
-    concise = (CONSOLIDATE_SYSTEM + BRIEF_RULE, CONSOLIDATE_MAX_TOKENS)
-    full = (CONSOLIDATE_SYSTEM + LONG_RULE, LONG_OUTPUT_MAX_TOKENS)
+    concise = (CONSOLIDATE_SYSTEM + BRIEF_RULE, _limit(CONSOLIDATE_MAX_TOKENS, think))
+    full = (CONSOLIDATE_SYSTEM + LONG_RULE, _limit(LONG_OUTPUT_MAX_TOKENS, think))
     final_system, final_limit = full if long_output else concise
     ask = dict(cfg=cfg, think=think, cancel=cancel)
 
@@ -402,7 +429,7 @@ def consolidate(text, instruction, *, cfg, think=False, long_output=False,
     est_tokens = _tokens(material, ratio)
     done = _send_parts(parts, read, cfg=cfg, est_tokens=est_tokens)
     total = len(done)
-    part_limit = final_limit if total == 1 else CONSOLIDATE_MAX_TOKENS
+    part_limit = final_limit if total == 1 else concise[1]
     warnings = [
         _cut_short("the answer" if total == 1 else "part {} of {}".format(k, total), part_limit)
         for k, (_, _, (_, finish)) in enumerate(done, 1)
@@ -411,6 +438,8 @@ def consolidate(text, instruction, *, cfg, think=False, long_output=False,
     if total == 1:
         return {"text": done[0][2][0], "parts": 1, "warnings": warnings}
 
+    # Every partial answer has text (an empty one raised EmptyReply), so the
+    # reduce never reads "nothing found" into a part the model did not answer.
     sections = "\n\n".join(
         "Answer for {}:\n{}".format(_where(k, total, first, chunk), answer)
         for k, (first, chunk, (answer, _)) in enumerate(done, 1)
@@ -446,7 +475,8 @@ def transform(text, instruction, *, cfg, think=False, part_tokens=TRANSFORM_PART
     The un-numbered text is measured and split into parts of ``part_tokens``,
     cut after a blank line when possible; each part is one request, and the
     outputs are concatenated in order, each keeping the line breaks around its
-    source part.
+    source part. With ``think``, every request's limit gets
+    :data:`THINK_ALLOWANCE` more. A blank part may come back empty.
 
     Returns ``{"text", "parts", "warnings"}``; ``warnings`` notes any part
     that hit the output limit. Raises :class:`TooLarge` (before any model
@@ -458,9 +488,10 @@ def transform(text, instruction, *, cfg, think=False, part_tokens=TRANSFORM_PART
     def rewrite(k, total, first, chunk):
         where = "" if total == 1 else " (part {} of {})".format(k, total)
         user = "Instruction:\n{}\n\nText{}:\n{}".format(instruction, where, chunk)
-        max_tokens = min(2 * _tokens(chunk, ratio) + 1024, TRANSFORM_MAX_TOKENS)
+        max_tokens = _limit(min(2 * _tokens(chunk, ratio) + 1024, TRANSFORM_MAX_TOKENS), think)
         output, finish = _ask(
-            TRANSFORM_SYSTEM, user, cfg=cfg, think=think, max_tokens=max_tokens, cancel=cancel
+            TRANSFORM_SYSTEM, user, cfg=cfg, think=think, max_tokens=max_tokens, cancel=cancel,
+            allow_empty=not chunk.strip(),
         )
         return output, finish, max_tokens
 

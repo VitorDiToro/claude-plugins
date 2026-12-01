@@ -264,6 +264,14 @@ MODEL_DOWN_MESSAGE = (
     "Do not rerun this command; its full output is in the log."
 )
 
+# The model is up but answered nothing (often: thinking used the whole output
+# budget). The output comes back as with the model down, but the plugin stays usable.
+EMPTY_REPLY_MESSAGE = (
+    "The local model returned an empty answer (often because its reasoning used the whole "
+    "output budget); qwen-local is still available. Do not rerun this command: to ask again, "
+    "pass its log to qwen_read_files with think=false or a narrower instruction."
+)
+
 RUN_TOO_LARGE_ADVICE = (
     "Narrow the command (for example, filter it with grep), or ask about part of the log "
     "(for example, grep or sed -n on it). The full output is in {}"
@@ -366,9 +374,9 @@ def _nothing_written(target):
     return " Nothing was written to {}.".format(target) if target else ""
 
 
-def _model_down_body(output, log, target):
-    """What Bash would have returned, behind a note that the local model is unavailable."""
-    message = MODEL_DOWN_MESSAGE + _nothing_written(target)
+def _model_down_body(output, log, target, message=MODEL_DOWN_MESSAGE):
+    """What Bash would have returned, behind ``message`` (by default: the model is unavailable)."""
+    message += _nothing_written(target)
     if len(output) <= OFFLINE_INLINE_MAX:
         return message + "\n\n" + output
     preview = output[:OFFLINE_PREVIEW]
@@ -467,6 +475,9 @@ def qwen_run(command, instruction, cwd=None, timeout_s=None, think=False, output
                 output, instruction, cfg=cfg, think=think, long_output=target is not None,
                 cancel=cancel,
             )
+        except digest.EmptyReply:
+            notes.append("local-model-empty-reply")
+            body = _model_down_body(output, log, target, EMPTY_REPLY_MESSAGE)
         except digest.ModelUnavailable:
             notes.append("local-model-unavailable")
             body = _model_down_body(output, log, target)
@@ -522,6 +533,12 @@ FILES_DOWN_MESSAGE = (
     "normally (use Read)."
 )
 
+FILES_EMPTY_MESSAGE = (
+    "The local model returned an empty answer (often because its reasoning used the whole "
+    "output budget); qwen-local is still available. Retry with think=false or a narrower "
+    "instruction, or read the files normally (use Read)."
+)
+
 FILES_TOO_LARGE_ADVICE = (
     "Point at fewer files, or ask about part of the material (for example, a narrower glob, "
     "or one section of the log cut out with sed -n). The converted text, with a header per "
@@ -538,6 +555,12 @@ TRANSFORM_STOPPED = {
     "local-model-unavailable": (
         "Not written: the local model became unavailable, and nothing partial was written. "
         "Continue without qwen-local for these (read them normally):"
+    ),
+    "local-model-empty-reply": (
+        "Not written: the local model returned an empty answer for the first of these (often "
+        "because its reasoning used the whole output budget), and nothing partial was written. "
+        "qwen-local is still available: transform these again with think=false or in smaller "
+        "pieces:"
     ),
     "cancelled": "Not written (cancelled):",
     "too-large": (
@@ -639,13 +662,13 @@ def _capped(lines, runs, key):
     )]
 
 
-def _files_down_body(docs, target, runs):
-    """The files to read instead, with their sizes but not their content."""
+def _files_down_body(docs, target, runs, message=FILES_DOWN_MESSAGE):
+    """``message``, then the files to read instead, with their sizes but not their content."""
     listing = "\n".join(_capped(
         [_size_line(doc.path, writer.count_lines(doc.text), len(doc.text)) for doc in docs],
         runs, "files",
     ))
-    return FILES_DOWN_MESSAGE + _nothing_written(target) + "\n\n" + listing
+    return message + _nothing_written(target) + "\n\n" + listing
 
 
 def _examples(groups, limit):
@@ -792,8 +815,8 @@ def _transform_docs(docs, per_doc, instruction, *, cfg, think, cancel, runs):
 
     Returns a dict: ``written`` (``writer.write_text`` results), ``failed``
     (``(target, reason)``), ``pending`` (``(doc path, target)`` not done),
-    ``stop`` (``None``, ``"local-model-unavailable"``, ``"cancelled"`` or
-    ``"too-large"``, with ``too_large`` the ``(doc, TooLarge)``), ``parts``,
+    ``stop`` (``None``, ``"local-model-unavailable"``, ``"local-model-empty-reply"``,
+    ``"cancelled"`` or ``"too-large"``, with ``too_large`` the ``(doc, TooLarge)``), ``parts``,
     ``warnings`` and ``first`` (the first written text, for the sample).
     """
     done = dict(written=[], failed=[], pending=[], stop=None, too_large=None, parts=0,
@@ -805,6 +828,8 @@ def _transform_docs(docs, per_doc, instruction, *, cfg, think, cancel, runs):
                 result = digest.transform(
                     doc.text, instruction, cfg=cfg, think=think, cancel=cancel
                 )
+        except digest.EmptyReply:
+            done["stop"] = "local-model-empty-reply"
         except digest.ModelUnavailable:
             done["stop"] = "local-model-unavailable"
         except digest.Cancelled:
@@ -914,6 +939,9 @@ def qwen_read_files(paths, instruction, think=False, output_path=None, mode="con
                 material, instruction, cfg=cfg, think=think, long_output=target is not None,
                 cancel=cancel,
             )
+        except digest.EmptyReply:
+            notes.append("local-model-empty-reply")
+            body = _files_down_body(docs, target, runs, FILES_EMPTY_MESSAGE)
         except digest.ModelUnavailable:
             notes.append("local-model-unavailable")
             body = _files_down_body(docs, target, runs)
@@ -962,6 +990,8 @@ def qwen_read_files(paths, instruction, think=False, output_path=None, mode="con
                 doc.path, exc, digest.TRANSFORM_PART_TOKENS, cfg, target,
                 TRANSFORM_TOO_LARGE_ADVICE.format(log),
             )
+        elif done["stop"] == "local-model-empty-reply":
+            body = _files_down_body(docs, target, runs, FILES_EMPTY_MESSAGE)
         else:
             body = _files_down_body(docs, target, runs)
     body = _with_skipped(body, loaded.skipped, runs)
