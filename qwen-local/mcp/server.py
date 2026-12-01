@@ -30,6 +30,7 @@ SERVER_INFO = {"name": "qwen-local", "version": "1.0.0"}
 # JSON-RPC 2.0 error codes.
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
 
 
 # --------------------------------------------------------------------------- #
@@ -330,7 +331,10 @@ def serve(stdin=None, stdout=None):
             stdout.flush()
 
     def work(request, cancel):
-        response = dispatch(request, cancel=cancel)
+        try:
+            response = dispatch(request, cancel=cancel)
+        except Exception as exc:  # e.g. malformed params: answer, never leave the client waiting
+            response = _error(request.get("id"), INTERNAL_ERROR, f"{type(exc).__name__}: {exc}")
         if response is not None and not cancel.is_set():
             write(response)
 

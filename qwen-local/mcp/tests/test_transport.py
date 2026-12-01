@@ -136,6 +136,22 @@ class ServeTest(unittest.TestCase):
         self.assertFalse(self.serving.is_alive(), "serve() did not return after EOF")
         self.assertTrue(self.saw_cancel.is_set())
 
+    def test_error_escaping_dispatch_answers_internal_error(self):
+        server.register("unencodable", EMPTY_SCHEMA, lambda: {"value": object()})
+        self.addCleanup(server.TOOLS.pop, "unencodable", None)
+        bad_calls = {
+            1: "not an object",
+            2: {"name": ["x"], "arguments": {}},
+            3: {"name": "unencodable", "arguments": {}},
+        }
+        for req_id, params in bad_calls.items():
+            self._send({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": params})
+        for req_id in bad_calls:
+            with self.subTest(req_id=req_id):
+                self.assertTrue(self.out.wait_for(req_id, 2.0), "no response: client would hang")
+                response = next(r for r in self.out.responses if r.get("id") == req_id)
+                self.assertEqual(response["error"]["code"], -32603)
+
 
 class ChatTest(unittest.TestCase):
     def test_chat_cancel_aborts_inflight_request(self):
