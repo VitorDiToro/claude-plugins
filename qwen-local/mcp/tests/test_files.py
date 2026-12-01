@@ -134,6 +134,19 @@ class ExpandTest(FilesTestBase):
         self.assertIn((env, "sensitive"), loaded.skipped)
         self.assertIn((os.path.dirname(hosts), "sensitive"), loaded.skipped)
 
+    def test_expand_leaves_out_excluded_folder(self):
+        a = self.write("docs/a.md", "A\n")
+        earlier = self.write("docs/en/a.md", "earlier output\n")
+        en = os.path.realpath(os.path.dirname(earlier))
+        for path in (os.path.join(self.d, "docs"), os.path.join(self.d, "docs/**/*.md")):
+            with self.subTest(path=path):
+                self.assertEqual([f for f, _ in files.expand([path], exclude=[en])], [a])
+        # A folder that holds the walk's own start is not left out, nor an explicit file.
+        holder = os.path.realpath(os.path.join(self.d, "docs"))
+        self.assertEqual([f for f, _ in files.expand([os.path.dirname(earlier)],
+                                                     exclude=[holder])], [earlier])
+        self.assertEqual([f for f, _ in files.expand([earlier], exclude=[en])], [earlier])
+
     def test_explicit_qwen_local_log_allowed(self):
         log = self.write(".qwen-local/out/20261201-120000-abcdef.log", "previous output\n")
         self.assertEqual(files.expand([log]), [(log, os.path.dirname(log))])

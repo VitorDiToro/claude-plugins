@@ -700,29 +700,52 @@ def _with_skipped(body, skipped, runs):
     return body.rstrip("\n") + "\n\n" + "\n".join(lines)
 
 
+def _transform_folder(paths, output_path):
+    """The folder ``transformar`` writes to (absolute), or ``None`` when it writes one file.
+
+    One file is written for a single input file, unless ``output_path`` is a
+    folder or ends in ``/``.
+    """
+    folder = os.path.abspath(os.path.expanduser(output_path))
+    one_file = len(paths) == 1 and os.path.isfile(os.path.expanduser(paths[0]))
+    if one_file and not os.path.isdir(folder) and not output_path.endswith(("/", os.sep)):
+        return None
+    return folder
+
+
 def _plan_targets(paths, docs, mode, output_path, overwrite):
     """Check, before any model call, where the result goes; return ``(target, per_doc)``.
 
     In ``consolidar``, ``target`` is the output file and ``per_doc`` is
     ``None``. In ``transformar``, ``per_doc`` has each doc's output file: for
-    a single input file, ``output_path`` itself (unless it is a folder or ends
-    in ``/``); otherwise the doc's place under the folder ``output_path``,
-    which is then ``target``. Raises ``writer.WriteRefused``, or
-    ``ValueError`` when two docs would go to the same file.
+    a single input file, ``output_path`` itself (see :func:`_transform_folder`);
+    otherwise the doc's place under the folder ``output_path``, which is then
+    ``target``. A target that is one of the files read (``docs``, compared
+    after resolving links) is refused, overwrite or not. Raises
+    ``writer.WriteRefused``, or ``ValueError`` when two docs would go to the
+    same file.
     """
+    inputs = {os.path.realpath(doc.path) for doc in docs}
+
+    def check(path):
+        target = os.path.abspath(os.path.expanduser(path))
+        if os.path.realpath(target) in inputs:
+            raise writer.WriteRefused(
+                "{} is also one of the files read; choose an output_path outside the input "
+                "files and folders".format(target)
+            )
+        return writer.check_target(target, overwrite=overwrite)
+
     if mode == "consolidar":
-        return writer.check_target(output_path, overwrite=overwrite), None
-    folder = os.path.abspath(os.path.expanduser(output_path))
-    one_file = len(paths) == 1 and os.path.isfile(os.path.expanduser(paths[0]))
-    if one_file and not os.path.isdir(folder) and not output_path.endswith(("/", os.sep)):
-        target = writer.check_target(output_path, overwrite=overwrite)
+        return check(output_path), None
+    folder = _transform_folder(paths, output_path)
+    if folder is None:
+        target = check(output_path)
         return target, [target]
     per_doc = []
     sources = {}
     for doc in docs:
-        target = writer.check_target(
-            writer.mirror_path(doc.path, doc.base, folder), overwrite=overwrite
-        )
+        target = check(writer.mirror_path(doc.path, doc.base, folder))
         if target in sources:
             raise ValueError("{} and {} would both be written to {}".format(
                 sources[target], doc.path, target
@@ -856,7 +879,9 @@ def qwen_read_files(paths, instruction, think=False, output_path=None, mode="con
             "mode 'transformar' needs output_path: the file, or the folder, to write to"
         )
     cfg = config.load()
-    loaded = files.load(paths)
+    # A rerun into an output folder inside the input must not read its own earlier output.
+    folder = _transform_folder(paths, output_path) if mode == "transformar" else None
+    loaded = files.load(paths, exclude=(os.path.realpath(folder),) if folder else ())
     docs = loaded.docs
     target, per_doc = None, None
     if docs and output_path:

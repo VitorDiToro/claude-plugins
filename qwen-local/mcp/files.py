@@ -160,8 +160,27 @@ def _add(path, base, found, skipped):
     found.setdefault(path, base)
 
 
-def _walk(root, base, found, skipped):
-    """Add every file under ``root``, without entering :data:`SKIP_DIRS` or sensitive folders."""
+def _inside(path, folder):
+    """Whether ``path`` is ``folder`` or lies under it (both absolute and resolved)."""
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _excluder(exclude, root):
+    """A test for the paths a walk or glob from ``root`` leaves out: those inside ``exclude``.
+
+    A folder of ``exclude`` that holds ``root`` itself is ignored, so naming a
+    folder inside the output folder still reads it.
+    """
+    real_root = os.path.realpath(root)
+    active = [folder for folder in exclude if not _inside(real_root, folder)]
+    return lambda path: any(_inside(os.path.realpath(path), folder) for folder in active)
+
+
+def _walk(root, base, found, skipped, excluded):
+    """Add every file under ``root``, without entering :data:`SKIP_DIRS` or sensitive folders.
+
+    Paths for which ``excluded`` is true are left out without a word.
+    """
 
     def unreadable(exc):
         skipped.append((exc.filename, exc.strerror or str(exc)))
@@ -170,7 +189,7 @@ def _walk(root, base, found, skipped):
         kept = []
         for name in sorted(dirnames):
             sub = os.path.join(folder, name)
-            if name in SKIP_DIRS:
+            if name in SKIP_DIRS or excluded(sub):
                 continue
             if is_sensitive(sub):
                 skipped.append((sub, "sensitive"))
@@ -178,7 +197,9 @@ def _walk(root, base, found, skipped):
             kept.append(name)
         dirnames[:] = kept
         for name in sorted(filenames):
-            _add(os.path.join(folder, name), base, found, skipped)
+            path = os.path.join(folder, name)
+            if not excluded(path):
+                _add(path, base, found, skipped)
 
 
 def _glob_base(pattern):
@@ -190,15 +211,17 @@ def _glob_base(pattern):
     return os.path.dirname(pattern)
 
 
-def expand(paths, skipped=None):
+def expand(paths, skipped=None, exclude=()):
     """The files named by ``paths``, as a sorted list of ``(file, base)`` without duplicates.
 
     Each entry of ``paths`` (``~`` expanded, relative to the current folder)
     is a file (``base`` = its folder), a folder walked recursively (``base`` =
     that folder), or a glob read with ``glob.glob(recursive=True)`` (``base`` =
     the part before the first wildcard). Walks and globs leave out
-    :data:`SKIP_DIRS`; an explicit path inside one of them is read. Files are
-    absolute paths.
+    :data:`SKIP_DIRS`, and whatever lies in a folder of ``exclude`` (resolved
+    absolute paths: the output folder, so a rerun does not read its own
+    earlier output) unless that folder holds the walk or glob's own start; an
+    explicit path inside one of them is read. Files are absolute paths.
 
     Files that are left out (sensitive, binary, not a regular file,
     unreadable) are appended to ``skipped``, when given, as ``(path, reason)``.
@@ -215,22 +238,25 @@ def expand(paths, skipped=None):
             if is_sensitive(path):
                 raise PermissionError("{} matches the sensitive-file denylist".format(raw))
             if os.path.isdir(path):
-                _walk(path, path, found, skipped)
+                _walk(path, path, found, skipped, _excluder(exclude, path))
             else:
                 _add(path, os.path.dirname(path), found, skipped)
         elif _MAGIC.search(raw):
             base = _glob_base(path)
+            excluded = _excluder(exclude, base)
             matches = sorted(glob.glob(path, recursive=True))
             if not matches:
                 raise FileNotFoundError("nothing matches {}".format(raw))
             for match in matches:
                 if SKIP_DIRS.intersection(os.path.relpath(match, base).split(os.sep)):
                     continue
+                if excluded(match):
+                    continue
                 if os.path.isdir(match):
                     if is_sensitive(match):
                         skipped.append((match, "sensitive"))
                     else:
-                        _walk(match, base, found, skipped)
+                        _walk(match, base, found, skipped, excluded)
                 else:
                     _add(match, base, found, skipped)
         else:
@@ -374,8 +400,8 @@ def convert(path):
     return _read_text(path)
 
 
-def load(paths):
-    """Expand ``paths`` and convert each file; return a :class:`LoadResult`.
+def load(paths, *, exclude=()):
+    """Expand ``paths`` (leaving out ``exclude``) and convert each file; return a :class:`LoadResult`.
 
     ``docs`` holds a :class:`Doc` per file read, in :func:`expand`'s order;
     ``skipped`` the ``(path, reason)`` of each file left out, sorted, so a
@@ -383,7 +409,7 @@ def load(paths):
     """
     skipped = []
     docs = []
-    for path, base in expand(paths, skipped):
+    for path, base in expand(paths, skipped, exclude):
         try:
             docs.append(Doc(path, base, convert(path)))
         except (ConversionError, OSError) as exc:

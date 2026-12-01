@@ -411,6 +411,45 @@ class TransformTest(ReadFilesTestBase):
         self.assertEqual(self.read(kept), "keep me\n")
         self.assertFalse(os.path.exists(self.runs))
 
+    def test_rerun_into_output_folder_inside_input_skips_previous_output(self):
+        fake = self.fake(chat_response=_upper)
+        self.write("docs/a.md", "alpha\n")
+        en = os.path.join(self.docs, "en")
+        self.transform(output_path=en)
+        self.assertEqual(self.read(os.path.join(en, "a.md")), "ALPHA\n")
+        for paths in ([self.docs], [os.path.join(self.docs, "**", "*.md")]):
+            with self.subTest(paths=paths):
+                fake.requests.clear()
+                result = self.transform(paths, en, overwrite=True)
+                self.assertEqual(_header(result)["files"], "1")
+                self.assertEqual(len(fake.requests), 1)
+                self.assertNotIn("ALPHA", fake.requests[0][1]["messages"][-1]["content"])
+                self.assertFalse(os.path.exists(os.path.join(en, "en")))
+                self.assertEqual(self.read(os.path.join(en, "a.md")), "ALPHA\n")
+
+    def test_output_over_an_input_refused_before_model(self):
+        fake = self.fake(chat_response=_upper)
+        a = self.write("docs/a.md", "alpha\n")
+        cases = [
+            {"paths": [a], "mode": "transformar", "output_path": a, "overwrite": True},
+            {"paths": [a], "mode": "transformar", "output_path": a},
+            {"paths": [a], "output_path": a, "overwrite": True},  # consolidar
+            {"paths": [self.docs], "output_path": a, "overwrite": True},
+            {"paths": [self.docs], "mode": "transformar", "output_path": self.docs,
+             "overwrite": True},
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                result = _call(dict(args, instruction="x"))
+                self.assertTrue(result.get("isError"))
+                text = result["content"][0]["text"]
+                self.assertIn(a, text)
+                self.assertIn("is also one of the files read", text)
+                self.assertNotIn("pass overwrite=true", text)
+        self.assertEqual(fake.requests, [])
+        self.assertEqual(self.read(a), "alpha\n")
+        self.assertFalse(os.path.exists(self.runs))
+
     def test_transformar_two_inputs_to_one_target_refused(self):
         fake = self.fake(chat_response=_upper)
         self.write("docs/x/same.md", "one\n")
