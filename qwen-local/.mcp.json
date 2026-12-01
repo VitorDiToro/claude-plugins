@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "qwen-local": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/server.py"],
+      "timeout": 21600000
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "qwen-local",
+  "version": "1.0.0",
+  "description": "Economiza o limite de uso do Claude delegando a um modelo local (llama-server) a leitura de saídas longas de comandos, logs e documentos locais: o Claude recebe só a resposta e o caminho do material completo, e resultados longos, como resumos e traduções, vão direto para um arquivo.",
+  "author": {
+    "name": "Vitor",
+    "email": "vitorrditoro@gmail.com"
+  },
+  "license": "MIT",
+  "keywords": ["modelo-local", "llama-server", "mcp", "logs", "documentação", "resumo", "tradução", "tokens"]
+}

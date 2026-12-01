@@ -14,6 +14,7 @@ Personal plugin marketplace for [Claude Code](https://code.claude.com).
 | `commit-helper` | 1.1.1   | Generates Conventional Commits messages from your staged changes.  | [docs/commit-helper.md](docs/commit-helper.md) |
 | `desrobotizar`  | 2.0.1   | Removes AI-writing tells from Brazilian Portuguese text (40 patterns). | [docs/desrobotizar.md](docs/desrobotizar.md) *(pt-BR)* |
 | `revisor-academico` | 2.0.0 | Editorial review of academic LaTeX reports: recognizes ABNT and institutional variants (such as Inatel's), otherwise follows the document's own pattern. Flags LaTeX, grammar, terminology, structure and technical-content issues as Markdown, without changing the sources. | [docs/revisor-academico.md](docs/revisor-academico.md) *(pt-BR)* |
+| `qwen-local` | 1.0.0 | Saves Claude usage by having a local model (llama-server) read long command output, logs and local documents: Claude gets only the answer and the path to the full material, and long results such as summaries and translations go straight to a file. | [docs/qwen-local.md](docs/qwen-local.md) |
 
 ### Installation
 
@@ -22,7 +23,11 @@ Personal plugin marketplace for [Claude Code](https://code.claude.com).
 /plugin install commit-helper@ditoro-plugins
 /plugin install desrobotizar@ditoro-plugins
 /plugin install revisor-academico@ditoro-plugins
+/plugin install qwen-local@ditoro-plugins
 ```
+
+`qwen-local` needs a local model server and a few command-line tools: see its
+[prerequisites](docs/qwen-local.md#prerequisites).
 
 ### Updating
 
@@ -56,6 +61,7 @@ Marketplace pessoal de plugins do [Claude Code](https://code.claude.com).
 | `commit-helper` | 1.1.1  | Gera mensagens no padrão Conventional Commits a partir do seu stage.   | [docs/commit-helper.md](docs/commit-helper.md) |
 | `desrobotizar`  | 2.0.1  | Remove sinais de escrita gerada por IA em textos em pt-BR (40 padrões). | [docs/desrobotizar.md](docs/desrobotizar.md) |
 | `revisor-academico` | 2.0.0 | Revisão editorial de relatórios acadêmicos em LaTeX: reconhece a ABNT e variações institucionais (como a do Inatel) e, quando nenhuma se aplica, segue o padrão do próprio documento. Aponta problemas de LaTeX, gramática, terminologia, estrutura e conteúdo técnico em Markdown, sem alterar os arquivos-fonte. | [docs/revisor-academico.md](docs/revisor-academico.md) |
+| `qwen-local` | 1.0.0 | Economiza o limite de uso do Claude delegando a um modelo local (llama-server) a leitura de saídas longas de comandos, logs e documentos locais: o Claude recebe só a resposta e o caminho do material completo, e resultados longos, como resumos e traduções, vão direto para um arquivo. | [docs/qwen-local.md](docs/qwen-local.md) |
 
 ### Instalação
 
@@ -64,7 +70,11 @@ Marketplace pessoal de plugins do [Claude Code](https://code.claude.com).
 /plugin install commit-helper@ditoro-plugins
 /plugin install desrobotizar@ditoro-plugins
 /plugin install revisor-academico@ditoro-plugins
+/plugin install qwen-local@ditoro-plugins
 ```
+
+O `qwen-local` precisa de um servidor de modelo local e de algumas ferramentas de linha de
+comando: veja os [pré-requisitos](docs/qwen-local.md#pré-requisitos).
 
 ### Atualizar
 

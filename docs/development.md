@@ -2,8 +2,9 @@
 
 This repository **is** a Claude Code plugin marketplace (`ditoro-plugins`): a catalog of plugins,
 each shipping one or more skills. There is no build step — the "code" is mostly Markdown skills plus
-JSON manifests that Claude Code reads. A skill may also ship helper scripts with their own tests
-(currently only `revisor-academico`; see [Skills with scripts](#skills-with-scripts)).
+JSON manifests that Claude Code reads. A plugin may also ship Python code with its own tests
+(`revisor-academico`'s helper scripts and `qwen-local`'s MCP server; see
+[Skills with scripts](#skills-with-scripts)).
 
 ## Repository structure
 
@@ -89,6 +90,18 @@ python3 -m unittest discover -p 'test_*.py'
 
 The spell-check tests fail if the `pt_BR` dictionary is not installed. `__pycache__/` is
 git-ignored.
+
+`qwen-local` ships an MCP server in `qwen-local/mcp/` (standard library only), declared in the
+plugin's `.mcp.json`. Its tests are `unittest` modules under `mcp/tests/`:
+
+```
+cd qwen-local/mcp
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+Tests that need `pdftotext` or `pandoc` are skipped when it is not installed, and
+`test_integration.py`, which runs against the real model server, is skipped when nothing answers
+on `QWEN_LOCAL_URL`.
 
 ## Conventions
 
