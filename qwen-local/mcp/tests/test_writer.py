@@ -56,6 +56,22 @@ class CheckTargetTest(unittest.TestCase):
             writer.check_target(self.tmp, overwrite=True)
         self.assertIn("directory", str(caught.exception))
 
+    @unittest.skipIf(os.geteuid() == 0, "root may write to any folder")
+    def test_check_target_refuses_unwritable_folder(self):
+        locked = os.path.join(self.tmp, "locked")
+        os.mkdir(locked)
+        existing = os.path.join(locked, "old.md")
+        open(existing, "w", encoding="utf-8").close()
+        os.chmod(locked, 0o555)
+        self.addCleanup(os.chmod, locked, 0o755)
+        for path, overwrite in ((os.path.join(locked, "out.md"), False),
+                                (os.path.join(locked, "sub", "out.md"), False),
+                                (existing, True)):
+            with self.subTest(path=path):
+                with self.assertRaises(writer.WriteRefused) as caught:
+                    writer.check_target(path, overwrite=overwrite)
+                self.assertIn("not writable", str(caught.exception))
+
     def test_check_target_refuses_file_as_parent(self):
         a_file = os.path.join(self.tmp, "a-file")
         open(a_file, "w", encoding="utf-8").close()

@@ -293,6 +293,43 @@ class QwenRunTest(QwenRunTestBase):
         self.assertTrue(result.get("isError"))
         self.assertFalse(os.path.exists(os.path.join(self.work, "marker")))
 
+    @unittest.skipIf(os.geteuid() == 0, "root may write to any folder")
+    def test_output_path_unwritable_refused_before_running(self):
+        fake = self.fake(chat_response=_reply(ANSWER))
+        locked = os.path.join(self.work, "locked")
+        os.mkdir(locked)
+        os.chmod(locked, 0o555)
+        self.addCleanup(os.chmod, locked, 0o755)
+        result = _call({"command": "touch marker", "instruction": "x", "cwd": self.work,
+                        "output_path": os.path.join(locked, "out.md")})
+        self.assertTrue(result.get("isError"))
+        self.assertIn("not writable", result["content"][0]["text"])
+        self.assertFalse(os.path.exists(os.path.join(self.work, "marker")))
+        self.assertEqual(fake.requests, [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write to any folder")
+    def test_write_failure_returns_answer_inline(self):
+        # The folder is writable when checked; the command itself locks it, so
+        # writing the answer fails only after the command and the model ran.
+        self.fake(chat_response=_reply(ANSWER))
+        folder = os.path.join(self.work, "reports")
+        os.mkdir(folder)
+        self.addCleanup(os.chmod, folder, 0o755)
+        target = os.path.join(folder, "out.md")
+        result = self.qwen_run("seq 1 10; chmod 555 reports", output_path=target)
+        first, second = result.split("\n")[:2]
+        self.assertIn("source=local-model", first)
+        self.assertIn('note="write-failed: ', first)
+        self.assertIn("Permission denied", first)
+        self.assertNotIn("written=", first)
+        self.assertEqual(second, server.VERIFY_LINE)
+        self.assertEqual(_body(result), ANSWER)
+        self.assertFalse(os.path.exists(target))
+        (entry,) = self.records()
+        self.assertEqual(entry["source"], "local-model")
+        self.assertIn("write-failed", entry["note"])
+        self.assertEqual(entry["output_path"], target)
+
     def test_bad_cwd_returns_error_result(self):
         for cwd in (os.path.join(self.work, "missing"), os.path.join(self.work, "a-file")):
             if cwd.endswith("a-file"):

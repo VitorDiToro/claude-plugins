@@ -462,9 +462,14 @@ def qwen_run(command, instruction, cwd=None, timeout_s=None, think=False, output
             if target is None:
                 body = answer["text"]
             else:
-                written = writer.write_text(target, answer["text"])
-                header["written"] = written["path"]
-                body = _written_body(written, answer["text"])
+                try:
+                    written = writer.write_text(target, answer["text"])
+                except OSError as exc:  # keep the answer rather than lose the whole run
+                    notes.append("write-failed: {}".format(exc))
+                    body = answer["text"]
+                else:
+                    header["written"] = written["path"]
+                    body = _written_body(written, answer["text"])
     header["note"] = "; ".join(notes) or None
 
     runs.append_run({

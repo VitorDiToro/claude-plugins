@@ -23,7 +23,8 @@ def check_target(path, *, overwrite):
 
     Raises :class:`WriteRefused` when the path matches the sensitive-file
     denylist, is an existing directory, already exists and ``overwrite`` is
-    false, or sits under an existing file (so its folder cannot be created).
+    false, or when its nearest existing folder is a file or is not writable
+    (so the file, or the folders leading to it, could not be created).
     """
     target = os.path.abspath(os.path.expanduser(path))
     if files.is_sensitive(target):
@@ -37,6 +38,8 @@ def check_target(path, *, overwrite):
         parent = os.path.dirname(parent)
     if not os.path.isdir(parent):
         raise WriteRefused("{} cannot be created: {} is not a directory".format(target, parent))
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise WriteRefused("{} cannot be created: {} is not writable".format(target, parent))
     return target
 
 
