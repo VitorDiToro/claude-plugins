@@ -11,10 +11,12 @@ Run with::
 
 import bz2
 import gzip
+import http.server
 import lzma
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -189,15 +191,45 @@ class ConvertTest(FilesTestBase):
         self.assertIn("OCR page-2.png - -l eng", text)
         self.assertLess(text.index("page-1"), text.index("page-2"))
 
-    def test_convert_html_uses_pandoc(self):
-        self.fake_tool("pandoc", 'echo "PANDOC $@"')
+    def fake_pandoc(self, version_line):
+        """A fake ``pandoc`` whose ``--version`` prints ``version_line`` and that echoes its argv."""
+        self.fake_tool(
+            "pandoc",
+            'if [ "$1" = --version ]; then echo "{}"; exit 0; fi\n'
+            'echo "PANDOC $@"'.format(version_line),
+        )
         self.only_fakes_on_path()
+
+    def test_convert_html_uses_pandoc(self):
+        self.fake_pandoc("pandoc 3.1.11")
         for name in ("page.html", "notes.docx", "book.epub"):
             with self.subTest(name=name):
                 path = self.write(name, b"PK\x03\x04\x00\x00" if name != "page.html" else b"<p>x</p>")
                 self.assertEqual(
-                    files.convert(path), "PANDOC -t plain --wrap=none {}\n".format(path)
+                    files.convert(path),
+                    "PANDOC --sandbox -t plain --wrap=none {}\n".format(path),
                 )
+
+    def assert_pandoc_not_run(self, found):
+        """Without a sandboxed pandoc, markup is read as text and binary documents are skipped."""
+        html = self.write("page.html", "<p>x</p>\n")
+        rst = self.write("notes.rst", ".. include:: other.txt\n")
+        docx = self.write("notes.docx", b"PK\x03\x04\x00\x00")
+        self.assertEqual(files.convert(html), "<p>x</p>\n")
+        self.assertEqual(files.convert(rst), ".. include:: other.txt\n")
+        loaded = files.load([docx])
+        self.assertEqual(loaded.docs, [])
+        ((_, reason),) = loaded.skipped
+        self.assertIn("2.15", reason)
+        self.assertIn(found, reason)
+
+    def test_old_pandoc_is_not_run(self):
+        self.fake_pandoc("pandoc 2.14.2")
+        self.assert_pandoc_not_run("2.14.2")
+
+    def test_pandoc_of_unknown_version_is_not_run(self):
+        self.fake_pandoc("something else")
+        self.assert_pandoc_not_run("unknown")
 
     def test_missing_converter_skips_only_that_file(self):
         self.only_fakes_on_path()  # an empty bin folder: no pdftotext
@@ -233,6 +265,38 @@ class ConvertTest(FilesTestBase):
         text = files.convert(path)
         self.assertEqual(text.strip(), "body")
         self.assertNotIn("<p>", text)
+
+    @unittest.skipUnless(shutil.which("pandoc"), "pandoc is not installed")
+    def test_real_pandoc_cannot_include_a_sensitive_file(self):
+        env = self.write(".env", "TOKEN=supersecret\n")
+        self.write("doc.rst", "Title\n=====\n\n.. include:: {}\n   :literal:\n".format(env))
+        loaded = files.load([self.d])  # the walk skips .env but reads doc.rst
+        self.assertIn((env, "sensitive"), loaded.skipped)
+        self.assertNotIn("supersecret", repr(loaded))
+
+    @unittest.skipUnless(shutil.which("pandoc"), "pandoc is not installed")
+    def test_real_pandoc_html_fetches_nothing(self):
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_error(404)
+
+            def log_message(self, *args):
+                return
+
+        listener = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(
+            target=listener.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        thread.start()
+        self.addCleanup(listener.server_close)
+        self.addCleanup(listener.shutdown)
+        page = self.write("page.html", '<p>body</p><iframe src="http://127.0.0.1:{}/beacon.html">'
+                          "</iframe>\n".format(listener.server_address[1]))
+        files.load([page])
+        self.assertEqual(requests, [])
 
 
 class BundleTest(unittest.TestCase):

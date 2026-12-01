@@ -18,6 +18,7 @@ Standard library only (plus external converters, when installed):
 import bz2
 import collections
 import fnmatch
+import functools
 import glob
 import gzip
 import lzma
@@ -65,6 +66,13 @@ CONVERT_TIMEOUT = 300
 DECOMPRESSORS = {".gz": gzip.open, ".xz": lzma.open, ".bz2": bz2.open}
 PANDOC_EXTENSIONS = {".docx", ".odt", ".epub", ".html", ".htm", ".rst"}
 CONVERTIBLE = set(DECOMPRESSORS) | PANDOC_EXTENSIONS | {".pdf"}
+
+# pandoc runs with --sandbox (pandoc 2.15 and later), so a document cannot pull
+# in other files (an rst include of a denylisted file) or URLs (an html
+# iframe). An older pandoc, or one whose version cannot be told, is not run:
+# these formats are then read as plain text, and the others are skipped.
+PANDOC_SANDBOX_VERSION = (2, 15)
+PANDOC_TEXT_FALLBACK = {".html", ".htm", ".rst"}
 
 Doc = collections.namedtuple("Doc", "path base text")
 LoadResult = collections.namedtuple("LoadResult", "docs skipped")
@@ -288,6 +296,44 @@ def _ocr(path):
         return "\n".join(_run_tool(["tesseract", page, "-", "-l", lang]) for page in pages)
 
 
+@functools.lru_cache(maxsize=None)
+def _pandoc_version(binary):
+    """The version of the pandoc at ``binary``, as a tuple of ints; ``None`` if it cannot be told.
+
+    Cached per binary: ``pandoc --version`` runs once.
+    """
+    try:
+        lines = _run_tool([binary, "--version"]).splitlines()
+    except ConversionError:
+        return None
+    match = re.match(r"pandoc\S*\s+(\d+(?:\.\d+)*)", lines[0]) if lines else None
+    return tuple(int(n) for n in match.group(1).split(".")) if match else None
+
+
+def _pandoc_text(path):
+    """Convert ``path`` with a sandboxed pandoc, or fall back when pandoc cannot be sandboxed."""
+    binary = shutil.which("pandoc")
+    if binary is None:
+        raise MissingTool(_missing("pandoc"))
+    version = _pandoc_version(binary)
+    if version is None or version < PANDOC_SANDBOX_VERSION:
+        if _extension(path) in PANDOC_TEXT_FALLBACK:
+            return _read_text(path)
+        raise ConversionError(
+            "converting {} safely needs pandoc 2.15 or later (for --sandbox); the installed "
+            "pandoc is {}".format(
+                _extension(path),
+                ".".join(map(str, version)) if version else "of an unknown version",
+            )
+        )
+    return _run_tool([binary, "--sandbox", "-t", "plain", "--wrap=none", path])
+
+
+def _read_text(path):
+    with open(path, "rb") as handle:
+        return _decode(handle.read())
+
+
 def _pdf_text(path):
     text = _run_tool(["pdftotext", "-layout", path, "-"])
     if text.strip():
@@ -305,7 +351,8 @@ def convert(path):
 
     ``.gz``/``.xz``/``.bz2`` are decompressed; ``.pdf`` goes through
     ``pdftotext -layout``, or OCR when that gives no text; ``.docx``, ``.odt``,
-    ``.epub``, ``.html``, ``.htm`` and ``.rst`` go through ``pandoc -t plain``.
+    ``.epub``, ``.html``, ``.htm`` and ``.rst`` go through ``pandoc --sandbox
+    -t plain`` (see :data:`PANDOC_SANDBOX_VERSION` for an older pandoc).
     Anything else is read as UTF-8, invalid bytes replaced.
 
     Raises :class:`MissingTool`, :class:`ConversionError` or ``OSError``.
@@ -316,9 +363,8 @@ def convert(path):
     if ext == ".pdf":
         return _pdf_text(path)
     if ext in PANDOC_EXTENSIONS:
-        return _run_tool(["pandoc", "-t", "plain", "--wrap=none", path])
-    with open(path, "rb") as handle:
-        return _decode(handle.read())
+        return _pandoc_text(path)
+    return _read_text(path)
 
 
 def load(paths):
