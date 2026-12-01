@@ -1,0 +1,271 @@
+"""Tests for ``files``: expanding paths, converting documents, the sensitive-path denylist.
+
+Fake converters are small ``/bin/sh`` scripts in a temporary ``bin`` folder;
+a test that uses them puts that folder alone on ``PATH``, so the real tools
+are never picked up (and a tool left out of the folder is "not installed").
+
+Run with::
+
+    cd qwen-local/mcp && python3 -m unittest discover -s tests -p 'test_*.py'
+"""
+
+import bz2
+import gzip
+import lzma
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+import files
+
+
+def _minimal_pdf(text):
+    """A one-page PDF showing ``text`` (ASCII) in Helvetica, with a correct xref table."""
+    stream = "BT /F1 24 Tf 20 60 Td ({}) Tj ET".format(text).encode("ascii")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    for offset in offsets:
+        out += b"%010d 00000 n \n" % offset
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1, xref
+    )
+    return bytes(out)
+
+
+class FilesTestBase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = os.path.join(tmp.name, "d")
+        os.mkdir(self.d)
+        self.bin = os.path.join(tmp.name, "bin")
+        os.mkdir(self.bin)
+
+    def write(self, rel, data):
+        """Write ``data`` (text or bytes) to ``d/<rel>``, creating folders; return the path."""
+        path = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if isinstance(data, bytes):
+            with open(path, "wb") as handle:
+                handle.write(data)
+        else:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(data)
+        return path
+
+    def rel(self, path):
+        return os.path.relpath(path, self.d)
+
+    def fake_tool(self, name, script):
+        """Put a ``/bin/sh`` script named ``name`` in the fake ``bin`` folder."""
+        path = os.path.join(self.bin, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n" + script + "\n")
+        os.chmod(path, 0o755)
+
+    def only_fakes_on_path(self):
+        patcher = mock.patch.dict(os.environ, {"PATH": self.bin})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class ExpandTest(FilesTestBase):
+    def test_expand_dir_recursive_skips_dirs_and_binaries(self):
+        for skipped in (".git", "node_modules", ".venv", "__pycache__", ".qwen-local"):
+            self.write(os.path.join(skipped, "x.md"), "hidden\n")
+        self.write("a.md", "A\n")
+        self.write("sub/b.tex", "B\n")
+        self.write("img.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        found = files.expand([self.d])
+        self.assertEqual({self.rel(f) for f, _ in found}, {"a.md", "sub/b.tex"})
+        self.assertEqual({base for _, base in found}, {self.d})
+        self.assertEqual(found, sorted(found))
+
+    def test_expand_glob_recursive(self):
+        self.write("docs/a.md", "A\n")
+        self.write("docs/x/y/b.md", "B\n")
+        self.write("docs/c.txt", "C\n")
+        self.write("docs/node_modules/m.md", "M\n")
+        found = files.expand([os.path.join(self.d, "docs/**/*.md")])
+        self.assertEqual({self.rel(f) for f, _ in found}, {"docs/a.md", "docs/x/y/b.md"})
+        self.assertEqual({base for _, base in found}, {os.path.join(self.d, "docs")})
+
+    def test_expand_file_base_is_its_folder_and_duplicates_dropped(self):
+        a = self.write("sub/a.md", "A\n")
+        found = files.expand([a, os.path.join(self.d, "sub"), a])
+        self.assertEqual(found, [(a, os.path.dirname(a))])
+
+    def test_expand_nothing_matches_raises(self):
+        pattern = os.path.join(self.d, "*.nope")
+        with self.assertRaises(FileNotFoundError) as caught:
+            files.expand([pattern])
+        self.assertIn(pattern, str(caught.exception))
+        missing = os.path.join(self.d, "missing.md")
+        with self.assertRaises(FileNotFoundError) as caught:
+            files.expand([missing])
+        self.assertIn(missing, str(caught.exception))
+
+    def test_explicit_sensitive_raises_and_walk_skips(self):
+        env = self.write(".env", "TOKEN=1\n")
+        hosts = self.write(".ssh/known_hosts", "x\n")
+        self.write("notes.md", "N\n")
+        for path in (env, hosts, os.path.dirname(hosts)):
+            with self.subTest(path=path), self.assertRaises(PermissionError):
+                files.expand([path])
+        loaded = files.load([self.d])
+        self.assertEqual([self.rel(doc.path) for doc in loaded.docs], ["notes.md"])
+        self.assertIn((env, "sensitive"), loaded.skipped)
+        self.assertIn((os.path.dirname(hosts), "sensitive"), loaded.skipped)
+
+    def test_explicit_qwen_local_log_allowed(self):
+        log = self.write(".qwen-local/out/20261201-120000-abcdef.log", "previous output\n")
+        self.assertEqual(files.expand([log]), [(log, os.path.dirname(log))])
+        self.assertEqual(files.load([log]).docs[0].text, "previous output\n")
+
+
+class ConvertTest(FilesTestBase):
+    def test_convert_gz_xz_bz2(self):
+        text = "line one\nlinha dois ç\n"
+        for ext, module in ((".gz", gzip), (".xz", lzma), (".bz2", bz2)):
+            with self.subTest(ext=ext):
+                path = self.write("log" + ext, module.compress(text.encode("utf-8")))
+                self.assertEqual(files.convert(path), text)
+        # Compressed data has NUL bytes, but a convertible file is not binary.
+        self.assertEqual(len(files.expand([self.d])), 3)
+
+    def test_compressed_binary_is_skipped(self):
+        path = self.write("backup.tar.gz", gzip.compress(b"name\x00\x00\x00data"))
+        loaded = files.load([path])
+        self.assertEqual(loaded.docs, [])
+        self.assertIn("binary", loaded.skipped[0][1])
+
+    def test_convert_pdf_uses_pdftotext(self):
+        self.fake_tool("pdftotext", 'echo "PDFTEXT $@"')
+        self.only_fakes_on_path()
+        pdf = self.write("doc.pdf", b"%PDF-1.4 fake")
+        self.assertEqual(files.convert(pdf), "PDFTEXT -layout {} -\n".format(pdf))
+
+    def test_scanned_pdf_without_tesseract_is_skipped(self):
+        self.fake_tool("pdftotext", r"printf '\f\n'")
+        self.only_fakes_on_path()
+        pdf = self.write("scan.pdf", b"%PDF-1.4 fake")
+        loaded = files.load([pdf])
+        self.assertEqual(loaded.docs, [])
+        ((path, reason),) = loaded.skipped
+        self.assertEqual(path, pdf)
+        self.assertIn("tesseract", reason)
+
+    def test_scanned_pdf_ocr_with_tesseract(self):
+        self.fake_tool("pdftotext", r"printf '\f\n'")
+        # pdftoppm -r 300 -png <pdf> <prefix>: one image per page.
+        self.fake_tool("pdftoppm", 'printf x > "$5-1.png"; printf x > "$5-2.png"')
+        self.fake_tool(
+            "tesseract",
+            'if [ "$1" = --list-langs ]; then\n'
+            '  printf "List of available languages in \\"/x/\\" (2):\\neng\\nosd\\n"; exit 0\n'
+            "fi\n"
+            'echo "OCR ${1##*/} $2 $3 $4"',
+        )
+        self.only_fakes_on_path()
+        pdf = self.write("scan.pdf", b"%PDF-1.4 fake")
+        text = files.convert(pdf)
+        # Without "por" installed, OCR falls back to English only.
+        self.assertIn("OCR page-1.png - -l eng", text)
+        self.assertIn("OCR page-2.png - -l eng", text)
+        self.assertLess(text.index("page-1"), text.index("page-2"))
+
+    def test_convert_html_uses_pandoc(self):
+        self.fake_tool("pandoc", 'echo "PANDOC $@"')
+        self.only_fakes_on_path()
+        for name in ("page.html", "notes.docx", "book.epub"):
+            with self.subTest(name=name):
+                path = self.write(name, b"PK\x03\x04\x00\x00" if name != "page.html" else b"<p>x</p>")
+                self.assertEqual(
+                    files.convert(path), "PANDOC -t plain --wrap=none {}\n".format(path)
+                )
+
+    def test_missing_converter_skips_only_that_file(self):
+        self.only_fakes_on_path()  # an empty bin folder: no pdftotext
+        a = self.write("a.md", "A\n")
+        pdf = self.write("doc.pdf", b"%PDF-1.4 fake")
+        loaded = files.load([self.d])
+        self.assertEqual([doc.path for doc in loaded.docs], [a])
+        ((path, reason),) = loaded.skipped
+        self.assertEqual(path, pdf)
+        self.assertIn("poppler", reason)
+
+    def test_converter_failure_skips_that_file(self):
+        self.fake_tool("pdftotext", 'echo "Syntax Error: broken xref" >&2; exit 1')
+        self.only_fakes_on_path()
+        pdf = self.write("broken.pdf", b"%PDF-1.4 fake")
+        loaded = files.load([pdf])
+        self.assertEqual(loaded.docs, [])
+        self.assertIn("broken xref", loaded.skipped[0][1])
+
+    def test_non_utf8_file_decoded_with_replacement(self):
+        path = self.write("latin1.log", "café olá\n".encode("latin-1"))
+        self.assertEqual(files.convert(path), "caf\ufffd ol\ufffd\n")
+        self.assertEqual(files.load([path]).docs[0].text, "caf\ufffd ol\ufffd\n")
+
+    @unittest.skipUnless(shutil.which("pdftotext"), "pdftotext is not installed")
+    def test_real_pdftotext(self):
+        pdf = self.write("hello.pdf", _minimal_pdf("Hello PDF world"))
+        self.assertIn("Hello PDF world", files.convert(pdf))
+
+    @unittest.skipUnless(shutil.which("pandoc"), "pandoc is not installed")
+    def test_real_pandoc_html(self):
+        path = self.write("page.html", "<html><body><p>body</p></body></html>\n")
+        text = files.convert(path)
+        self.assertEqual(text.strip(), "body")
+        self.assertNotIn("<p>", text)
+
+
+class BundleTest(unittest.TestCase):
+    def test_bundle_one_header_per_file(self):
+        docs = [files.Doc("/x/a.md", "/x", "A\n"), files.Doc("/x/b.md", "/x", "B")]
+        self.assertEqual(
+            files.bundle(docs), "===== /x/a.md =====\nA\n\n===== /x/b.md =====\nB\n"
+        )
+
+
+class SensitiveTest(unittest.TestCase):
+    def test_estimate_tokens_formula(self):
+        self.assertEqual(files.estimate_tokens("a" * 350), 100)
+        self.assertEqual(files.estimate_tokens(""), 0)
+
+    def test_is_sensitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(files.is_sensitive(os.path.join(tmp, ".env")))
+            self.assertTrue(files.is_sensitive(os.path.join(tmp, "id_rsa")))
+            self.assertTrue(files.is_sensitive(os.path.join(tmp, ".ssh", "known_hosts")))
+            self.assertFalse(files.is_sensitive(os.path.join(tmp, "notes.txt")))
+
+    def test_is_sensitive_resolves_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, ".env")
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("secret=1")
+            link = os.path.join(tmp, "notes.txt")
+            os.symlink(target, link)
+            self.assertTrue(files.is_sensitive(link))
+            with self.assertRaises(PermissionError):
+                files.expand([link])
+
+
+if __name__ == "__main__":
+    unittest.main()

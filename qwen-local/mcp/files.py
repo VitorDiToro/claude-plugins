@@ -1,15 +1,33 @@
-"""Reading and bounding local text files for delegation to the local model.
+"""Finding and converting the local files ``qwen_read_files`` reads.
 
-Standard library only. These helpers back the ``qwen_read_files`` tool:
+Standard library only (plus external converters, when installed):
 
-- :func:`gather` reads and concatenates text files, refusing any whose resolved
-  path matches the sensitive-file denylist (:func:`is_sensitive`).
-- :func:`estimate_tokens` gives a cheap character-based token estimate used to
-  keep a request under the model's context budget.
+- :func:`expand` turns files, folders (walked recursively) and globs into the
+  list of files to read, skipping :data:`SKIP_DIRS`, binary files and paths
+  on the sensitive-file denylist (:func:`is_sensitive`);
+- :func:`convert` gives a file's text: compressed files are decompressed, PDFs
+  go through ``pdftotext`` (OCR with ``tesseract`` when there is no text
+  layer), documents through ``pandoc``; anything else is read as UTF-8;
+- :func:`load` does both, setting aside (with the reason) each file that
+  cannot be read, and :func:`bundle` joins the texts under one header per
+  file;
+- :func:`estimate_tokens` gives the character-based token estimate used to
+  size the material.
 """
 
+import bz2
+import collections
 import fnmatch
+import glob
+import gzip
+import lzma
 import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+import prereqs
 
 # Approximate characters per token for English/code text; used only to keep a
 # request inside the context budget, so a coarse estimate is sufficient.
@@ -34,6 +52,32 @@ SENSITIVE_DENYLIST = (
     "*credentials*",
     "*secret*",
 )
+
+# Folders a walk (or a glob) never enters. A path named explicitly is read
+# even inside one of them, e.g. a log from ``.qwen-local/out``.
+SKIP_DIRS = {".git", "node_modules", ".qwen-local", "__pycache__", ".venv"}
+
+# A file is binary when this many first bytes hold a NUL byte.
+BINARY_PROBE = 8192
+# Seconds each converter run may take.
+CONVERT_TIMEOUT = 300
+
+DECOMPRESSORS = {".gz": gzip.open, ".xz": lzma.open, ".bz2": bz2.open}
+PANDOC_EXTENSIONS = {".docx", ".odt", ".epub", ".html", ".htm", ".rst"}
+CONVERTIBLE = set(DECOMPRESSORS) | PANDOC_EXTENSIONS | {".pdf"}
+
+Doc = collections.namedtuple("Doc", "path base text")
+LoadResult = collections.namedtuple("LoadResult", "docs skipped")
+
+_MAGIC = re.compile(r"[*?[]")
+
+
+class ConversionError(Exception):
+    """A file could not be turned into text; the message says why."""
+
+
+class MissingTool(ConversionError):
+    """The program needed to convert a file is not installed; the message names the package."""
 
 
 def estimate_tokens(text):
@@ -69,27 +113,235 @@ def is_sensitive(path):
     return False
 
 
-def gather(paths):
-    """Read ``paths`` and return their concatenated contents with headers.
+# --------------------------------------------------------------------------- #
+# Expanding paths                                                             #
+# --------------------------------------------------------------------------- #
+def _extension(path):
+    return os.path.splitext(path)[1].lower()
 
-    Each path is resolved with :func:`os.path.realpath` and must not match the
-    sensitive-file denylist.
 
-    Raises
-    ------
-    PermissionError
-        If a path matches the denylist.
-    OSError
-        If a permitted file cannot be opened or read.
+def _has_nul(data):
+    return b"\0" in data[:BINARY_PROBE]
+
+
+def _add(path, base, found, skipped):
+    """Record ``path`` (read relative to ``base``) in ``found``, or why not in ``skipped``."""
+    if is_sensitive(path):
+        skipped.append((path, "sensitive"))
+        return
+    if not os.path.isfile(path):
+        skipped.append((path, "not a regular file"))
+        return
+    if _extension(path) not in CONVERTIBLE:
+        try:
+            with open(path, "rb") as handle:
+                binary = _has_nul(handle.read(BINARY_PROBE))
+        except OSError as exc:
+            skipped.append((path, str(exc)))
+            return
+        if binary:
+            skipped.append((path, "binary"))
+            return
+    found.setdefault(path, base)
+
+
+def _walk(root, base, found, skipped):
+    """Add every file under ``root``, without entering :data:`SKIP_DIRS` or sensitive folders."""
+
+    def unreadable(exc):
+        skipped.append((exc.filename, exc.strerror or str(exc)))
+
+    for folder, dirnames, filenames in os.walk(root, onerror=unreadable):
+        kept = []
+        for name in sorted(dirnames):
+            sub = os.path.join(folder, name)
+            if name in SKIP_DIRS:
+                continue
+            if is_sensitive(sub):
+                skipped.append((sub, "sensitive"))
+                continue
+            kept.append(name)
+        dirnames[:] = kept
+        for name in sorted(filenames):
+            _add(os.path.join(folder, name), base, found, skipped)
+
+
+def _glob_base(pattern):
+    """The folder before the first wildcard component of the absolute ``pattern``."""
+    parts = pattern.split(os.sep)
+    for index, part in enumerate(parts):
+        if _MAGIC.search(part):
+            return os.sep.join(parts[:index]) or os.sep
+    return os.path.dirname(pattern)
+
+
+def expand(paths, skipped=None):
+    """The files named by ``paths``, as a sorted list of ``(file, base)`` without duplicates.
+
+    Each entry of ``paths`` (``~`` expanded, relative to the current folder)
+    is a file (``base`` = its folder), a folder walked recursively (``base`` =
+    that folder), or a glob read with ``glob.glob(recursive=True)`` (``base`` =
+    the part before the first wildcard). Walks and globs leave out
+    :data:`SKIP_DIRS`; an explicit path inside one of them is read. Files are
+    absolute paths.
+
+    Files that are left out (sensitive, binary, not a regular file,
+    unreadable) are appended to ``skipped``, when given, as ``(path, reason)``.
+
+    Raises ``FileNotFoundError`` naming a path or glob that matches nothing,
+    and ``PermissionError`` for an explicitly named sensitive path.
     """
-    chunks = []
-    for path in paths:
-        real_path = os.path.realpath(path)
-        if is_sensitive(real_path):
-            raise PermissionError(
-                "path matches the sensitive-file denylist: {}".format(path)
-            )
-        with open(real_path, "r", encoding="utf-8", errors="replace") as handle:
-            content = handle.read()
-        chunks.append("===== {} =====\n{}".format(path, content))
-    return "\n\n".join(chunks)
+    if skipped is None:
+        skipped = []
+    found = {}
+    for raw in paths:
+        path = os.path.abspath(os.path.expanduser(raw))
+        if os.path.lexists(path):
+            if is_sensitive(path):
+                raise PermissionError("{} matches the sensitive-file denylist".format(raw))
+            if os.path.isdir(path):
+                _walk(path, path, found, skipped)
+            else:
+                _add(path, os.path.dirname(path), found, skipped)
+        elif _MAGIC.search(raw):
+            base = _glob_base(path)
+            matches = sorted(glob.glob(path, recursive=True))
+            if not matches:
+                raise FileNotFoundError("nothing matches {}".format(raw))
+            for match in matches:
+                if SKIP_DIRS.intersection(os.path.relpath(match, base).split(os.sep)):
+                    continue
+                if os.path.isdir(match):
+                    if is_sensitive(match):
+                        skipped.append((match, "sensitive"))
+                    else:
+                        _walk(match, base, found, skipped)
+                else:
+                    _add(match, base, found, skipped)
+        else:
+            raise FileNotFoundError("no such file or folder: {}".format(raw))
+    return sorted(found.items())
+
+
+# --------------------------------------------------------------------------- #
+# Converting                                                                  #
+# --------------------------------------------------------------------------- #
+def _decode(data):
+    return data.decode("utf-8", errors="replace")
+
+
+def _missing(binary):
+    try:
+        return prereqs.missing_message(binary)
+    except KeyError:
+        return "{} is not installed".format(binary)
+
+
+def _run_tool(argv):
+    """Run a converter and return its standard output as text.
+
+    Raises :class:`MissingTool` when the program is not installed and
+    :class:`ConversionError` when it fails or takes over :data:`CONVERT_TIMEOUT`.
+    """
+    if shutil.which(argv[0]) is None:
+        raise MissingTool(_missing(argv[0]))
+    try:
+        done = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=CONVERT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ConversionError(
+            "{} took more than {} s".format(argv[0], CONVERT_TIMEOUT)
+        ) from exc
+    except OSError as exc:
+        raise ConversionError("{} could not run: {}".format(argv[0], exc)) from exc
+    if done.returncode != 0:
+        errors = _decode(done.stderr).strip().splitlines()
+        raise ConversionError("{} failed (exit {}){}".format(
+            argv[0], done.returncode, ": " + errors[-1] if errors else ""
+        ))
+    return _decode(done.stdout)
+
+
+def _decompress(path):
+    try:
+        with DECOMPRESSORS[_extension(path)](path, "rb") as handle:
+            data = handle.read()
+    except (OSError, EOFError, lzma.LZMAError) as exc:
+        raise ConversionError("could not decompress: {}".format(exc)) from exc
+    if _has_nul(data):
+        raise ConversionError("binary (once decompressed)")
+    return _decode(data)
+
+
+def _ocr(path):
+    """OCR every page of the PDF ``path`` (Portuguese and English when available)."""
+    langs = _run_tool(["tesseract", "--list-langs"]).split()
+    lang = "por+eng" if "por" in langs else "eng"
+    with tempfile.TemporaryDirectory(prefix="qwen-local-ocr-") as tmp:
+        _run_tool(["pdftoppm", "-r", "300", "-png", path, os.path.join(tmp, "page")])
+        pages = sorted(glob.glob(os.path.join(tmp, "page*.png")))
+        return "\n".join(_run_tool(["tesseract", page, "-", "-l", lang]) for page in pages)
+
+
+def _pdf_text(path):
+    text = _run_tool(["pdftotext", "-layout", path, "-"])
+    if text.strip():
+        return text
+    if shutil.which("tesseract") is None:
+        raise MissingTool(
+            "the PDF has no text layer (scanned?) and reading it needs OCR: "
+            + _missing("tesseract")
+        )
+    return _ocr(path)
+
+
+def convert(path):
+    """The text of the file ``path``, chosen by its extension.
+
+    ``.gz``/``.xz``/``.bz2`` are decompressed; ``.pdf`` goes through
+    ``pdftotext -layout``, or OCR when that gives no text; ``.docx``, ``.odt``,
+    ``.epub``, ``.html``, ``.htm`` and ``.rst`` go through ``pandoc -t plain``.
+    Anything else is read as UTF-8, invalid bytes replaced.
+
+    Raises :class:`MissingTool`, :class:`ConversionError` or ``OSError``.
+    """
+    ext = _extension(path)
+    if ext in DECOMPRESSORS:
+        return _decompress(path)
+    if ext == ".pdf":
+        return _pdf_text(path)
+    if ext in PANDOC_EXTENSIONS:
+        return _run_tool(["pandoc", "-t", "plain", "--wrap=none", path])
+    with open(path, "rb") as handle:
+        return _decode(handle.read())
+
+
+def load(paths):
+    """Expand ``paths`` and convert each file; return a :class:`LoadResult`.
+
+    ``docs`` holds a :class:`Doc` per file read, in :func:`expand`'s order;
+    ``skipped`` the ``(path, reason)`` of each file left out, sorted, so a
+    missing converter costs only that file. Raises what :func:`expand` raises.
+    """
+    skipped = []
+    docs = []
+    for path, base in expand(paths, skipped):
+        try:
+            docs.append(Doc(path, base, convert(path)))
+        except (ConversionError, OSError) as exc:
+            skipped.append((path, str(exc)))
+    return LoadResult(docs, sorted(skipped))
+
+
+def bundle(docs):
+    """The texts of ``docs`` joined, each under a ``===== <path> =====`` line."""
+    sections = []
+    for doc in docs:
+        text = doc.text if not doc.text or doc.text.endswith("\n") else doc.text + "\n"
+        sections.append("===== {} =====\n{}".format(doc.path, text))
+    return "\n".join(sections)
