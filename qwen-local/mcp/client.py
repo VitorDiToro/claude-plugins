@@ -2,8 +2,8 @@
 
 Standard library only (``urllib``). Two calls are exposed:
 
-- :func:`list_models` -- ``GET  {base_url}/v1/models``
-- :func:`chat`        -- ``POST {base_url}/v1/chat/completions``
+- :func:`context_size` -- ``GET  {base_url}/v1/models``
+- :func:`chat`         -- ``POST {base_url}/v1/chat/completions``
 
 Network failures surface as :class:`QwenConnectionError`, a ``ConnectionError``
 subclass, so callers can catch the standard base type.
@@ -30,8 +30,12 @@ def _post_json(url, payload, timeout):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def list_models(base_url, timeout=3.0):
-    """Return the list of model ids served at ``{base_url}/v1/models``.
+def context_size(base_url, timeout=3.0):
+    """Return the context window (``meta.n_ctx``) of the first served model.
+
+    llama-server reports the context it was started with under ``meta.n_ctx``
+    of each ``GET {base_url}/v1/models`` entry. Returns ``None`` if the field
+    is absent.
 
     Raises :class:`QwenConnectionError` if the server is unreachable, times out,
     returns a non-2xx status, or sends a body that is not valid JSON.
@@ -48,14 +52,11 @@ def list_models(base_url, timeout=3.0):
     except (OSError, ValueError) as exc:
         raise QwenConnectionError(f"bad response from {url}: {exc}") from exc
 
-    entries = data.get("data", []) if isinstance(data, dict) else []
-    models = []
-    for entry in entries:
-        if isinstance(entry, dict) and entry.get("id"):
-            models.append(entry["id"])
-        elif isinstance(entry, str) and entry:
-            models.append(entry)
-    return models
+    entries = data.get("data") if isinstance(data, dict) else None
+    first = entries[0] if isinstance(entries, list) and entries else None
+    meta = first.get("meta") if isinstance(first, dict) else None
+    n_ctx = meta.get("n_ctx") if isinstance(meta, dict) else None
+    return n_ctx if isinstance(n_ctx, int) else None
 
 
 def chat(messages, *, base_url, model, tools=None, think=False, max_tokens=None, timeout):

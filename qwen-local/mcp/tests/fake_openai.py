@@ -3,11 +3,11 @@
 Test helper -- not a test module. It starts an ``http.server.ThreadingHTTPServer``
 bound to ``127.0.0.1:0`` and answers the two endpoints this plugin talks to:
 
-- ``GET  /v1/models``            -- the model list used by ``client.list_models``.
+- ``GET  /v1/models``            -- the model list read by ``client.context_size``.
 - ``POST /v1/chat/completions``  -- the chat endpoint used by ``client.chat``.
 
-Both are scriptable, so later tasks can drive ``qwen_ask`` / the autonomous loop
-with canned responses. Use it as a context manager::
+Both are scriptable, so tests can drive the tools with canned responses. Use it
+as a context manager::
 
     with FakeOpenAI(models=["qwen3.6"]) as fake:
         base_url = fake.base_url
@@ -40,10 +40,11 @@ class _Handler(BaseHTTPRequestHandler):
             if ctrl.models_status != 200:
                 self._send_json(ctrl.models_status, {"error": {"message": "unavailable"}})
                 return
-            data = {
-                "object": "list",
-                "data": [{"id": m, "object": "model"} for m in ctrl.models],
-            }
+            entries = [{"id": m, "object": "model"} for m in ctrl.models]
+            if ctrl.n_ctx is not None:
+                for entry in entries:
+                    entry["meta"] = {"n_ctx": ctrl.n_ctx}
+            data = {"object": "list", "data": entries}
             self._send_json(200, data)
         else:
             self._send_json(404, {"error": {"message": "not found"}})
@@ -82,11 +83,15 @@ class FakeOpenAI:
     models_status:
         HTTP status for ``/v1/models`` (set to e.g. 503 to simulate a server
         that is reachable but not ready).
+    n_ctx:
+        context window reported as ``meta.n_ctx`` of each ``/v1/models`` entry,
+        as llama-server does; omitted when ``None``.
     """
 
-    def __init__(self, models=("qwen3.6",), chat_response=None, models_status=200):
+    def __init__(self, models=("qwen3.6",), chat_response=None, models_status=200, n_ctx=None):
         self.models = list(models)
         self.models_status = models_status
+        self.n_ctx = n_ctx
         self._chat_response = chat_response
         self.requests = []  # recorded [(path, parsed_body), ...]
         self._server = None

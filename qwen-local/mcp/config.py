@@ -18,45 +18,47 @@ class Config:
         (the client appends ``/v1/...`` itself).
     model:
         Model id to request from the server.
-    scope_path:
-        Path to the single, user-owned scope file that bounds autonomous
-        network actions (used by later tasks).
     runs_dir:
-        Directory where autonomous runs are logged (used by later tasks).
-    roots:
-        Filesystem roots the server is allowed to read from.
-    agent_sudo:
-        Whether the autonomous loop may propose privileged commands.
+        Directory holding the saved full outputs and the run log.
+    raw_max:
+        Outputs of at most this many characters are returned as they are,
+        without going through the model.
+    cmd_timeout:
+        Default time limit for a command, in seconds.
+    max_parts:
+        Maximum number of parts the material of one call may be split into.
     """
 
-    __slots__ = ("base_url", "model", "scope_path", "runs_dir", "roots", "agent_sudo")
+    __slots__ = ("base_url", "model", "runs_dir", "raw_max", "cmd_timeout", "max_parts")
 
-    def __init__(self, base_url, model, scope_path, runs_dir, roots, agent_sudo):
+    def __init__(self, base_url, model, runs_dir, raw_max, cmd_timeout, max_parts):
         self.base_url = base_url
         self.model = model
-        self.scope_path = scope_path
         self.runs_dir = runs_dir
-        self.roots = roots
-        self.agent_sudo = agent_sudo
+        self.raw_max = raw_max
+        self.cmd_timeout = cmd_timeout
+        self.max_parts = max_parts
 
     def __repr__(self):
         return (
-            "Config(base_url={!r}, model={!r}, scope_path={!r}, runs_dir={!r}, "
-            "roots={!r}, agent_sudo={!r})".format(
+            "Config(base_url={!r}, model={!r}, runs_dir={!r}, raw_max={!r}, "
+            "cmd_timeout={!r}, max_parts={!r})".format(
                 self.base_url,
                 self.model,
-                self.scope_path,
                 self.runs_dir,
-                self.roots,
-                self.agent_sudo,
+                self.raw_max,
+                self.cmd_timeout,
+                self.max_parts,
             )
         )
 
 
 DEFAULT_URL = "http://127.0.0.1:8080"
 DEFAULT_MODEL = "qwen3.6"
-DEFAULT_SCOPE = "~/.config/qwen-local/scope.txt"
-DEFAULT_RUNS = "./.qwen-local/runs/"
+DEFAULT_RUNS = "./.qwen-local"
+DEFAULT_RAW_MAX = 7000  # characters (~2K tokens)
+DEFAULT_CMD_TIMEOUT = 600  # seconds
+DEFAULT_MAX_PARTS = 8
 
 
 def _base_url(raw):
@@ -67,28 +69,23 @@ def _base_url(raw):
     return url
 
 
+def _int(env, name, default):
+    """Read integer setting ``name``; a missing or non-integer value gives ``default``."""
+    try:
+        return int(env[name])
+    except (KeyError, ValueError):
+        return default
+
+
 def load(environ=None):
     """Build a :class:`Config` from the environment (``os.environ`` by default)."""
     env = os.environ if environ is None else environ
 
-    base_url = _base_url(env.get("QWEN_LOCAL_URL", DEFAULT_URL))
-    model = env.get("QWEN_LOCAL_MODEL", DEFAULT_MODEL)
-    scope_path = os.path.expanduser(env.get("QWEN_LOCAL_SCOPE", DEFAULT_SCOPE))
-    runs_dir = env.get("QWEN_LOCAL_RUNS", DEFAULT_RUNS)
-
-    roots_raw = env.get("QWEN_LOCAL_ROOTS")
-    if roots_raw:
-        roots = [p for p in roots_raw.split(":") if p]
-    else:
-        roots = [os.getcwd()]
-
-    agent_sudo = env.get("QWEN_LOCAL_AGENT_SUDO", "0") == "1"
-
     return Config(
-        base_url=base_url,
-        model=model,
-        scope_path=scope_path,
-        runs_dir=runs_dir,
-        roots=roots,
-        agent_sudo=agent_sudo,
+        base_url=_base_url(env.get("QWEN_LOCAL_URL", DEFAULT_URL)),
+        model=env.get("QWEN_LOCAL_MODEL", DEFAULT_MODEL),
+        runs_dir=env.get("QWEN_LOCAL_RUNS", DEFAULT_RUNS),
+        raw_max=_int(env, "QWEN_LOCAL_RAW_MAX", DEFAULT_RAW_MAX),
+        cmd_timeout=_int(env, "QWEN_LOCAL_CMD_TIMEOUT", DEFAULT_CMD_TIMEOUT),
+        max_parts=_int(env, "QWEN_LOCAL_MAX_PARTS", DEFAULT_MAX_PARTS),
     )

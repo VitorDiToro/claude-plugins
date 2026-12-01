@@ -1,4 +1,4 @@
-"""Tests for the text-delegation tools: ``qwen_ask`` and ``qwen_read_files``.
+"""Tests for the ``qwen_read_files`` tool and its ``files`` helpers.
 
 Run with::
 
@@ -57,74 +57,57 @@ def _bodies(fake):
     return [body for path, body in fake.requests if path.rstrip("/") == "/v1/chat/completions"]
 
 
-class AskTest(unittest.TestCase):
-    def test_ask_round_trip(self):
-        with FakeOpenAI() as fake:
-            fake.set_chat_response(_assistant("ok", {"predicted_n": 2}))
-            with env(QWEN_LOCAL_URL=fake.base_url, QWEN_LOCAL_MODEL="qwen3.6"):
-                result = server.qwen_ask("hi")
-        self.assertIn("ok", result["text"])
-        self.assertIn("timings", result)
-        self.assertEqual(result["timings"], {"predicted_n": 2})
-
-
 class ReadFilesTest(unittest.TestCase):
-    def test_read_files_within_root(self):
+    def test_read_files_round_trip(self):
         marker = "SENTINEL_CONTENT_7f3a9c"
-        with tempfile.TemporaryDirectory() as root:
-            target = os.path.join(root, "note.txt")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "note.txt")
             with open(target, "w", encoding="utf-8") as fh:
                 fh.write(marker)
             with FakeOpenAI() as fake:
                 fake.set_chat_response(_assistant("summary-done"))
-                with env(QWEN_LOCAL_URL=fake.base_url, QWEN_LOCAL_ROOTS=root):
+                with env(QWEN_LOCAL_URL=fake.base_url):
                     result = server.qwen_read_files([target], "summarize this")
             self.assertIn("summary-done", result["text"])
             bodies = _bodies(fake)
             self.assertEqual(len(bodies), 1)
             self.assertIn(marker, json.dumps(bodies[0]))
 
-    def test_read_files_refuses_outside_roots(self):
-        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as other:
-            outside = os.path.join(other, "secret_notes.txt")
-            with open(outside, "w", encoding="utf-8") as fh:
+    def test_read_files_outside_cwd_allowed(self):
+        with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as elsewhere:
+            path = os.path.join(data, "notes.txt")
+            with open(path, "w", encoding="utf-8") as fh:
                 fh.write("data")
-            with FakeOpenAI() as fake:
-                with env(QWEN_LOCAL_URL=fake.base_url, QWEN_LOCAL_ROOTS=root):
-                    result = server.qwen_read_files([outside], "read it")
-                self.assertIn("error", result)
-                self.assertIn("root", result["error"].lower())
-                self.assertEqual(_bodies(fake), [])
+            previous = os.getcwd()
+            os.chdir(elsewhere)
+            try:
+                with FakeOpenAI() as fake:
+                    fake.set_chat_response(_assistant("ANSWER"))
+                    with env(QWEN_LOCAL_URL=fake.base_url):
+                        result = server.qwen_read_files([path], "x")
+            finally:
+                os.chdir(previous)
+        self.assertIn("ANSWER", json.dumps(result))
 
     def test_read_files_refuses_sensitive(self):
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory() as tmp:
             for name in (".env", "id_rsa"):
-                path = os.path.join(root, name)
+                path = os.path.join(tmp, name)
                 with open(path, "w", encoding="utf-8") as fh:
                     fh.write("secret=1")
                 with FakeOpenAI() as fake:
-                    with env(QWEN_LOCAL_URL=fake.base_url, QWEN_LOCAL_ROOTS=root):
+                    with env(QWEN_LOCAL_URL=fake.base_url):
                         result = server.qwen_read_files([path], "read it")
                     self.assertIn("error", result)
                     self.assertEqual(_bodies(fake), [])
 
-    def test_read_files_refuses_traversal(self):
-        with tempfile.TemporaryDirectory() as root:
-            escape = os.path.join(root, "..", "..", "..", "..", "etc", "passwd")
-            with FakeOpenAI() as fake:
-                with env(QWEN_LOCAL_URL=fake.base_url, QWEN_LOCAL_ROOTS=root):
-                    result = server.qwen_read_files([escape], "read it")
-                self.assertIn("error", result)
-                self.assertIn("root", result["error"].lower())
-                self.assertEqual(_bodies(fake), [])
-
     def test_read_files_over_budget(self):
-        with tempfile.TemporaryDirectory() as root:
-            target = os.path.join(root, "big.txt")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "big.txt")
             with open(target, "w", encoding="utf-8") as fh:
                 fh.write("a" * 400_000)  # ~114k estimated tokens, over the 110k budget
             with FakeOpenAI() as fake:
-                with env(QWEN_LOCAL_URL=fake.base_url, QWEN_LOCAL_ROOTS=root):
+                with env(QWEN_LOCAL_URL=fake.base_url):
                     result = server.qwen_read_files([target], "summarize this")
                 self.assertIn("error", result)
                 self.assertIn("110000", result["error"].replace("_", ""))
@@ -137,34 +120,41 @@ class FilesUnitTest(unittest.TestCase):
         self.assertEqual(files.estimate_tokens(""), 0)
 
     def test_gather_concatenates_contents(self):
-        with tempfile.TemporaryDirectory() as root:
-            a = os.path.join(root, "a.txt")
-            b = os.path.join(root, "b.txt")
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.txt")
+            b = os.path.join(tmp, "b.txt")
             with open(a, "w", encoding="utf-8") as fh:
                 fh.write("AAA")
             with open(b, "w", encoding="utf-8") as fh:
                 fh.write("BBB")
-            bundle = files.gather([a, b], [root])
+            bundle = files.gather([a, b])
         self.assertIn("AAA", bundle)
         self.assertIn("BBB", bundle)
 
-    def test_gather_raises_outside_roots(self):
-        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as other:
-            path = os.path.join(other, "x.txt")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write("x")
-            with self.assertRaises(PermissionError):
-                files.gather([path], [root])
-
     def test_gather_raises_sensitive_component(self):
-        with tempfile.TemporaryDirectory() as root:
-            sub = os.path.join(root, ".ssh")
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = os.path.join(tmp, ".ssh")
             os.mkdir(sub)
             path = os.path.join(sub, "known_hosts")
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("x")
             with self.assertRaises(PermissionError):
-                files.gather([path], [root])
+                files.gather([path])
+
+    def test_is_sensitive_is_public(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(files.is_sensitive(os.path.join(tmp, ".env")))
+            self.assertTrue(files.is_sensitive(os.path.join(tmp, "id_rsa")))
+            self.assertFalse(files.is_sensitive(os.path.join(tmp, "notes.txt")))
+
+    def test_is_sensitive_resolves_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, ".env")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("secret=1")
+            link = os.path.join(tmp, "notes.txt")
+            os.symlink(target, link)
+            self.assertTrue(files.is_sensitive(link))
 
 
 if __name__ == "__main__":

@@ -1,10 +1,9 @@
 """Reading and bounding local text files for delegation to the local model.
 
-Standard library only. Two helpers back the ``qwen_read_files`` tool:
+Standard library only. These helpers back the ``qwen_read_files`` tool:
 
-- :func:`gather` reads and concatenates text files after two safety checks: the
-  resolved path must live inside one of the configured roots, and it must not
-  match the sensitive-file denylist.
+- :func:`gather` reads and concatenates text files, refusing any whose resolved
+  path matches the sensitive-file denylist (:func:`is_sensitive`).
 - :func:`estimate_tokens` gives a cheap character-based token estimate used to
   keep a request under the model's context budget.
 """
@@ -16,11 +15,10 @@ import os
 # request inside the context budget, so a coarse estimate is sufficient.
 _CHARS_PER_TOKEN = 3.5
 
-# Paths that must never be read, regardless of the configured roots. Entries
-# that look like directories (``~/...``) deny that directory and everything
-# under it; the remaining entries are glob patterns matched against the whole
-# resolved path and against every path component. All matching is
-# case-insensitive.
+# Paths that must never be read. Entries that look like directories (``~/...``)
+# deny that directory and everything under it; the remaining entries are glob
+# patterns matched against the whole resolved path and against every path
+# component. All matching is case-insensitive.
 SENSITIVE_DENYLIST = (
     "~/.ssh",
     "~/.gnupg",
@@ -43,17 +41,13 @@ def estimate_tokens(text):
     return int(len(text) / _CHARS_PER_TOKEN)
 
 
-def _within_roots(real_path, real_roots):
-    """True if ``real_path`` is one of ``real_roots`` or lives beneath one."""
-    for root in real_roots:
-        if real_path == root or real_path.startswith(root + os.sep):
-            return True
-    return False
+def is_sensitive(path):
+    """True if ``path`` hits the sensitive-file denylist (case-insensitive).
 
-
-def _is_sensitive(real_path):
-    """True if ``real_path`` hits the sensitive-file denylist (case-insensitive)."""
-    lowered = real_path.lower()
+    ``path`` is resolved with :func:`os.path.realpath` first, so a symlink
+    cannot hide a denied target.
+    """
+    lowered = os.path.realpath(path).lower()
     components = [c for c in lowered.split(os.sep) if c]
     for entry in SENSITIVE_DENYLIST:
         if entry.startswith("~") or os.sep in entry:
@@ -75,28 +69,23 @@ def _is_sensitive(real_path):
     return False
 
 
-def gather(paths, roots):
+def gather(paths):
     """Read ``paths`` and return their concatenated contents with headers.
 
-    Each path is resolved with :func:`os.path.realpath` and must live inside one
-    of ``roots`` (also resolved) and not match the sensitive-file denylist.
+    Each path is resolved with :func:`os.path.realpath` and must not match the
+    sensitive-file denylist.
 
     Raises
     ------
     PermissionError
-        If a path resolves outside every root, or matches the denylist.
+        If a path matches the denylist.
     OSError
         If a permitted file cannot be opened or read.
     """
-    real_roots = [os.path.realpath(r) for r in roots]
     chunks = []
     for path in paths:
         real_path = os.path.realpath(path)
-        if not _within_roots(real_path, real_roots):
-            raise PermissionError(
-                "path is outside the allowed roots: {}".format(path)
-            )
-        if _is_sensitive(real_path):
+        if is_sensitive(real_path):
             raise PermissionError(
                 "path matches the sensitive-file denylist: {}".format(path)
             )
