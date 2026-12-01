@@ -162,7 +162,7 @@ class ConsolidateTest(ReadFilesTestBase):
         self.assertEqual(result.split("\n")[1], server.VERIFY_LINE)
         body = _body(result)
         self.assertTrue(body.startswith(ANSWER), body)
-        self.assertIn("{}: binary".format(image), body)  # skipped files are always listed
+        self.assertIn("- binary: 1 file: {}".format(image), body)  # skipped files are always listed
         log = self.read(header["log"])
         self.assertTrue(header["log"].startswith(os.path.join(self.runs, "out")))
         self.assertIn("===== {} =====\nalpha\n".format(a), log)
@@ -189,6 +189,53 @@ class ConsolidateTest(ReadFilesTestBase):
         self.assertNotIn("CONTENT_MARKER", result)
         self.assertNotIn(server.VERIFY_LINE, result)
         self.assertEqual(self.records()[-1]["source"], "none")
+
+    def test_many_skipped_files_grouped_by_reason(self):
+        self.fake(chat_response=_reply(ANSWER))
+        build = os.path.join(self.docs, "build")
+        os.mkdir(build)
+        for i in range(2000):
+            with open(os.path.join(build, "f{:04d}.o".format(i)), "wb") as handle:
+                handle.write(b"\x7fELF\x00\x00")
+        a = self.write("docs/a.md", "alpha\n")
+        env = self.write("docs/.env", "TOKEN=1\n")
+        result = server.qwen_read_files([self.docs], "what is alpha?")
+        self.assertLess(len(result), 2000)
+        header, body = _header(result), _body(result)
+        self.assertEqual((header["source"], header["files"]), ("local-model", "1"))
+        self.assertTrue(body.startswith(ANSWER), body)
+        self.assertIn("Not read (2001 files)", body)
+        self.assertIn("- binary: 2000 files, e.g. ", body)
+        self.assertIn("- sensitive: 1 file: {}".format(env), body)
+        shown = re.findall(re.escape(build) + r"/f\d{4}\.o", body)
+        self.assertEqual(len(shown), 9)  # ten examples overall, one of them the .env
+        runs_jsonl = os.path.join(self.runs, "runs.jsonl")
+        self.assertIn(runs_jsonl, body)
+        entry = self.records()[-1]
+        self.assertEqual(len(entry["skipped"]), 2001)
+        self.assertIn([env, "sensitive"], entry["skipped"])
+        self.assertIn([os.path.join(build, "f1999.o"), "binary"], entry["skipped"])
+        self.assertEqual(entry["files"], [a])
+
+    def test_few_skipped_files_all_shown(self):
+        self.fake(chat_response=_reply(ANSWER))
+        self.write("docs/a.md", "alpha\n")
+        images = [self.write("docs/img{}.png".format(i), b"\x89PNG\x00") for i in range(3)]
+        body = _body(server.qwen_read_files([self.docs], "x"))
+        self.assertIn("Not read (3 files):\n- binary: 3 files: {}".format(", ".join(images)), body)
+        self.assertNotIn("runs.jsonl", body)  # nothing left out: no pointer to the full list
+
+    def test_offline_listing_capped(self):
+        paths = [self.write("docs/f{:02d}.md".format(i), "x\n") for i in range(60)]
+        result = server.qwen_read_files([self.docs], "x")
+        self.assertEqual(_header(result)["note"], "local-model-unavailable")
+        body = _body(result)
+        self.assertEqual(body.count(": 1 lines, 2 characters"), 50)
+        self.assertIn(paths[49], body)
+        self.assertNotIn(paths[50], body)
+        self.assertIn("and 10 more", body)
+        self.assertIn(os.path.join(self.runs, "runs.jsonl"), body)
+        self.assertEqual(self.records()[-1]["files"], paths)
 
     def test_output_path_consolidar_writes_file(self):
         answer = "".join("{:04d} ".format(i) for i in range(400))  # 2000 characters
@@ -275,9 +322,9 @@ class ConsolidateTest(ReadFilesTestBase):
         header = _header(result)
         self.assertEqual(header["source"], "none")
         self.assertNotIn("log", header)
-        self.assertIn("{}: binary".format(image), result)
-        self.assertIn(pdf, result)
+        self.assertIn("- binary: 1 file: {}".format(image), result)
         self.assertIn("poppler", result)
+        self.assertIn("(Debian/Ubuntu): 1 file: {}".format(pdf), result)
         self.assertEqual(self.records()[-1]["source"], "none")
 
     def test_cancelled_before_model(self):
@@ -452,6 +499,25 @@ class TransformTest(ReadFilesTestBase):
         self.assertIn(out_b, body)
         self.assertIn("1 of 2", body)
         self.assertEqual(self.records()[-1]["written"], [out_a])
+
+    def test_pending_listing_capped(self):
+        fake = None
+
+        def first_then_fail(request):
+            fake.chat_status = 500  # every later request fails
+            return _upper(request)
+
+        fake = self.fake(chat_response=first_then_fail)
+        paths = [self.write("docs/f{:02d}.md".format(i), "x\n") for i in range(60)]
+        body = _body(self.transform())
+        self.assertIn("1 of 60", body)
+        self.assertEqual(body.count(" (to {}".format(self.out)), 50)
+        self.assertNotIn(paths[51], body)
+        self.assertIn("and 9 more", body)
+        self.assertIn(os.path.join(self.runs, "runs.jsonl"), body)
+        entry = self.records()[-1]
+        self.assertEqual(entry["pending"], paths[1:])
+        self.assertEqual(entry["written"], [os.path.join(self.out, "f00.md")])
 
     def test_model_down_before_any_file_lists_files(self):
         a, b = self.two_docs()

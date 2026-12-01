@@ -132,6 +132,13 @@ def _has_nul(data):
     return b"\0" in data[:BINARY_PROBE]
 
 
+def _reason(exc):
+    """Why a file was not read: an ``OSError``'s message without the path (so reasons group)."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return str(exc)
+
+
 def _add(path, base, found, skipped):
     """Record ``path`` (read relative to ``base``) in ``found``, or why not in ``skipped``."""
     if is_sensitive(path):
@@ -145,7 +152,7 @@ def _add(path, base, found, skipped):
             with open(path, "rb") as handle:
                 binary = _has_nul(handle.read(BINARY_PROBE))
         except OSError as exc:
-            skipped.append((path, str(exc)))
+            skipped.append((path, _reason(exc)))
             return
         if binary:
             skipped.append((path, "binary"))
@@ -380,7 +387,7 @@ def load(paths):
         try:
             docs.append(Doc(path, base, convert(path)))
         except (ConversionError, OSError) as exc:
-            skipped.append((path, str(exc)))
+            skipped.append((path, _reason(exc)))
     return LoadResult(docs, sorted(skipped))
 
 
