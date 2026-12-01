@@ -27,21 +27,26 @@ plugin were not installed.
 | `qwen_status()` | Whether the model server answers, the model and its context size, and which converters are installed or missing, with the package that provides each. |
 
 - Every result starts with a `[qwen-local]` header: exit code, `source` (`local-model`, `raw` or
-  `none`), the log path, the size (lines, characters, estimated tokens) and the number of parts.
-  In the default mode (`consolidar`) the model quotes the lines its answer comes from
-  (`L123: …`), so Claude can open them in the log and check them before acting.
+  `none`), the log path, the size (lines, characters, and `tokens~`, a quick estimate at 3.5
+  characters per token) and the number of parts. In the default mode (`consolidar`) the model
+  quotes the lines its answer comes from (`L123: …`), so Claude can open them in the log and
+  check them before acting.
 - `output_path` writes the result to a file instead of returning it; only its size and a sample
   of ~300 characters come back. An existing file is refused unless `overwrite` is set; folders
   on the way are created; sensitive targets are always refused.
-- Material too large for one request is read in parts of ~80K estimated tokens (~40K in
-  `transformar`), with the same instruction, and the partial answers are joined in a final
-  request. Above 8 parts (`QWEN_LOCAL_MAX_PARTS`) nothing is read, and the result says to narrow
-  the command or point at fewer files.
+- Material too large for one request is read in parts of ~80K tokens (~40K in `transformar`),
+  with the same instruction, and the partial answers are joined in a final request. Part sizes
+  use the token count of the model server itself when it offers `POST /tokenize` (llama-server
+  does), with a 10% margin; otherwise they use the estimate of 3.5 characters per token. A part
+  the server still refuses as too long for its context is split in two and sent again. Material
+  that needs more than 8 parts (`QWEN_LOCAL_MAX_PARTS`), counting those splits, gets no answer
+  (`note=too-large`), and the result says to narrow the command or point at fewer files.
 - When the model is unavailable, or fails partway, there is no partial answer and nothing
   partial is written: `qwen_run` returns the output as Bash would (whole up to ~30,000
   characters; above that, the first 2,000 and the log path), and `qwen_read_files` lists the
-  files for Claude to read normally. (In `transformar` with several input files, the files
-  finished before the failure stay written, and the result lists the ones that were not.)
+  files for Claude to read normally. In `transformar` with several input files, a model failure,
+  or a file that turns out too large partway (`note=too-large`), stops the run: the files
+  finished before it stay written, and the rest are listed as "Not written".
 - `qwen_read_files` reads from any folder but refuses sensitive paths: `~/.ssh`, `~/.gnupg`,
   `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, and names matching `.env*`, `*.pem`, `*.key`,
   `id_*`, `.netrc`, `*credentials*` or `*secret*`. Folder walks skip `.git`, `node_modules`,
@@ -234,14 +239,16 @@ tool_timeout_sec = 21600
 - **Relative `output_path`.** A relative `output_path` (like relative `paths`) is taken from the
   server's folder (in Claude Code, the folder you started `claude` in), not from `qwen_run`'s
   `cwd`. With `cwd`, pass an absolute `output_path`.
-- **Output dense in digits.** Sizes are estimated at 3.5 characters per token. Long lists of
-  numbers, timestamps or hashes take more tokens than that; when one part then exceeds the
-  model's context, the server refuses the request and the call reports the local model as
-  unavailable (the output comes back as Bash would). For example, `seq 1 20000` (~109K
-  characters, estimated at ~31K tokens) comes to ~258K tokens with its lines numbered. Narrow such
-  output (`grep`, `tail`) before delegating.
-- **Very large material.** Above 8 parts (~640K estimated tokens, ~2.2 MB of text) nothing is
-  read. Command output beyond 64 MiB is cut (`note=output-truncated-64MiB`).
+- **Output dense in digits.** The model takes each digit as a token, so long lists of numbers,
+  timestamps or hashes hold far more tokens than prose of the same length, and the `tokens~`
+  estimate in the header understates them (a `too-large` message gives the count measured with
+  the server's tokenizer). For example, `seq 1 20000` (~109K characters, `tokens~=31112`) comes
+  to ~258K tokens with its lines numbered: it was read in 4 parts and took ~8.5 minutes. Narrow
+  such output (`grep`, `tail`) before delegating when you can.
+- **Very large material.** Material that needs more than 8 parts gets no answer: about 576K tokens
+  as the server counts them (8 parts of 80K tokens, filled to 90%), which is roughly 2 MB of
+  prose but only ~0.6 MB of output dense in digits; in `transformar`, half that per file. Command
+  output beyond 64 MiB is cut (`note=output-truncated-64MiB`).
 - **An agent running on the same local model.** Sessions whose main agent runs on this same model
   server are not handled. The server has a single slot, so each delegation would evict the
   agent's own conversation from the model's cache.
@@ -275,21 +282,28 @@ trabalha como se o plugin não estivesse instalado.
 | `qwen_status()` | Se o servidor do modelo responde, o modelo e o tamanho do contexto, e quais conversores estão instalados ou faltando, com o pacote que fornece cada um. |
 
 - Todo resultado começa com um cabeçalho `[qwen-local]`: código de saída, `source`
-  (`local-model`, `raw` ou `none`), o caminho do log, o tamanho (linhas, caracteres, tokens
-  estimados) e o número de partes. No modo padrão (`consolidar`), o modelo cita as linhas de onde
-  tirou a resposta (`L123: …`), para o Claude abri-las no log e conferir antes de agir.
+  (`local-model`, `raw` ou `none`), o caminho do log, o tamanho (linhas, caracteres e `tokens~`,
+  uma estimativa rápida de 3,5 caracteres por token) e o número de partes. No modo padrão
+  (`consolidar`), o modelo cita as linhas de onde tirou a resposta (`L123: …`), para o Claude
+  abri-las no log e conferir antes de agir.
 - `output_path` grava o resultado num arquivo em vez de devolvê-lo; voltam só o tamanho e uma
   amostra de ~300 caracteres. Arquivo já existente é recusado, salvo com `overwrite`; pastas no
   caminho são criadas; destinos sensíveis são sempre recusados.
-- Material grande demais para um pedido é lido em partes de ~80K tokens estimados (~40K em
-  `transformar`), com a mesma instrução, e as respostas parciais são juntadas num pedido final.
-  Acima de 8 partes (`QWEN_LOCAL_MAX_PARTS`) nada é lido, e o resultado sugere estreitar o comando
-  ou apontar menos arquivos.
+- Material grande demais para um pedido é lido em partes de ~80K tokens (~40K em `transformar`),
+  com a mesma instrução, e as respostas parciais são juntadas num pedido final. O tamanho das
+  partes usa a contagem de tokens do próprio servidor do modelo quando ele oferece
+  `POST /tokenize` (o llama-server oferece), com 10% de folga; senão, usa a estimativa de 3,5
+  caracteres por token. Uma parte que o servidor ainda recusa por não caber no contexto é dividida
+  em duas e enviada de novo. Material que precisa de mais de 8 partes (`QWEN_LOCAL_MAX_PARTS`),
+  contando essas divisões, fica sem resposta (`note=too-large`), e o resultado sugere estreitar o
+  comando ou apontar menos arquivos.
 - Quando o modelo está fora do ar, ou falha no meio, não há resposta parcial e nada parcial é
   gravado: o `qwen_run` devolve a saída como o Bash devolveria (inteira até ~30 000 caracteres;
   acima disso, os primeiros 2 000 e o caminho do log), e o `qwen_read_files` lista os arquivos
-  para o Claude lê-los normalmente. (No `transformar` com vários arquivos de entrada, os arquivos
-  terminados antes da falha continuam gravados, e o resultado lista os que não foram.)
+  para o Claude lê-los normalmente. No `transformar` com vários arquivos de entrada, uma falha do
+  modelo, ou um arquivo que se revela grande demais no meio do caminho (`note=too-large`),
+  interrompe a execução: os arquivos terminados antes continuam gravados, e os demais aparecem
+  como "Not written".
 - O `qwen_read_files` lê de qualquer pasta, mas recusa caminhos sensíveis: `~/.ssh`, `~/.gnupg`,
   `~/.aws`, `~/.config`, `~/.claude`, `~/.codex` e nomes que casam com `.env*`, `*.pem`, `*.key`,
   `id_*`, `.netrc`, `*credentials*` ou `*secret*`. Na varredura de pastas, pula `.git`,
@@ -483,14 +497,16 @@ tool_timeout_sec = 21600
 - **`output_path` relativo.** Um `output_path` relativo (como os `paths` relativos) parte da pasta
   do servidor (no Claude Code, a pasta em que você iniciou o `claude`), não do `cwd` do `qwen_run`.
   Com `cwd`, passe um `output_path` absoluto.
-- **Saída cheia de dígitos.** Os tamanhos são estimados em 3,5 caracteres por token. Listas longas
-  de números, carimbos de hora ou hashes ocupam mais tokens que isso; quando uma parte passa então
-  do contexto do modelo, o servidor recusa o pedido e a chamada informa que o modelo local está
-  fora do ar (a saída volta como o Bash devolveria). Por exemplo, `seq 1 20000` (~109K caracteres,
-  estimados em ~31K tokens) chega a ~258K tokens com as linhas numeradas. Estreite esse tipo de
-  saída (`grep`, `tail`) antes de delegar.
-- **Material muito grande.** Acima de 8 partes (~640K tokens estimados, ~2,2 MB de texto), nada é
-  lido. Saída de comando acima de 64 MiB é cortada (`note=output-truncated-64MiB`).
+- **Saída cheia de dígitos.** O modelo trata cada dígito como um token, então listas longas de
+  números, carimbos de hora ou hashes têm bem mais tokens que um texto corrido do mesmo tamanho, e
+  a estimativa `tokens~` do cabeçalho fica abaixo do real (uma mensagem de `too-large` traz a
+  contagem medida com o tokenizador do servidor). Por exemplo, `seq 1 20000` (~109K caracteres,
+  `tokens~=31112`) chega a ~258K tokens com as linhas numeradas: foi lido em 4 partes e levou
+  ~8,5 minutos. Estreite esse tipo de saída (`grep`, `tail`) antes de delegar, quando der.
+- **Material muito grande.** Material que precisa de mais de 8 partes fica sem resposta: cerca de
+  576K tokens na contagem do servidor (8 partes de 80K tokens, preenchidas até 90%), o que dá uns
+  2 MB de texto corrido, mas só ~0,6 MB de saída cheia de dígitos; no `transformar`, metade disso
+  por arquivo. Saída de comando acima de 64 MiB é cortada (`note=output-truncated-64MiB`).
 - **Agente rodando no mesmo modelo local.** Sessões cujo agente principal roda no mesmo servidor
   do modelo não são tratadas. O servidor tem um slot só, então cada delegação tiraria do cache do
   modelo a conversa do próprio agente.
