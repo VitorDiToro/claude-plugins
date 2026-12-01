@@ -275,6 +275,20 @@ class QwenRunTest(QwenRunTestBase):
         self.assertEqual(fake.requests, [])
         self.assertEqual(self.records()[-1]["source"], "none")
 
+    def test_output_over_the_bound_not_measured_or_sent(self):
+        fake = self.fake(chat_response=_reply(ANSWER), tokens_per_char=0.3)
+        os.environ["QWEN_LOCAL_MAX_PARTS"] = "1"  # at most 320 000 characters
+        result = self.qwen_run("seq 1 70000")  # 408 894 characters
+        header, body = _header(result), _body(result)
+        self.assertEqual((header["source"], header["note"]), ("none", "too-large"))
+        self.assertIn("408,894 characters", body)
+        self.assertIn("320,000 characters", body)
+        self.assertIn(header["log"], body)
+        self.assertIn("grep", body)
+        self.assertEqual(fake.tokenize_requests, [])
+        self.assertEqual(fake.requests, [])
+        self.assertEqual(len(self.read_log(result)), 408_894)
+
     def test_timeout_reported(self):
         result = self.qwen_run("echo started; sleep 5; echo never", timeout_s=1)
         header = _header(result)

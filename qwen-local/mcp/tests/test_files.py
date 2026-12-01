@@ -312,6 +312,103 @@ class ConvertTest(FilesTestBase):
         self.assertEqual(requests, [])
 
 
+class BoundTest(FilesTestBase):
+    """``load`` with ``max_chars`` and ``cancel``: stop early instead of reading everything."""
+
+    def sparse(self, rel, size):
+        """A text file of ``size`` bytes: 10K of text, then a hole that takes no disk space."""
+        path = self.write(rel, "text line\n" * 1000)
+        os.truncate(path, size)
+        return path
+
+    def test_plain_files_over_the_bound_are_not_read(self):
+        self.write("a.md", "A\n")
+        self.sparse("big.log", 50_000_000)
+        with mock.patch.object(files, "convert", wraps=files.convert) as convert:
+            with self.assertRaises(files.TooLarge) as caught:
+                files.load([self.d], max_chars=2_560_000)
+        convert.assert_not_called()
+        self.assertIn("50,000,002 bytes", str(caught.exception))
+        # Under the bound, the same files are read.
+        self.assertEqual(len(files.load([self.d], max_chars=60_000_000).docs), 2)
+
+    def test_converted_files_do_not_count_before_conversion(self):
+        self.fake_tool("pdftotext", 'echo "PDF TEXT"')
+        self.only_fakes_on_path()
+        pdf = self.write("scan.pdf", b"%PDF-1.4 " + b"x" * 5000)  # large file, little text
+        self.assertEqual(files.load([pdf], max_chars=1000).docs[0].text, "PDF TEXT\n")
+
+    def test_compressed_file_stops_at_the_bound(self):
+        path = self.write("huge.log.gz", gzip.compress(b"line\n" * 2_000_000))  # 10 MB inside
+        reads = []
+        real_open = gzip.open
+
+        def tracking_open(*args, **kwargs):
+            handle = real_open(*args, **kwargs)
+            real_read = handle.read
+
+            def read(size=-1):
+                reads.append(size)
+                return real_read(size)
+
+            handle.read = read
+            return handle
+
+        with mock.patch.dict(files.DECOMPRESSORS, {".gz": tracking_open}):
+            with self.assertRaises(files.TooLarge) as caught:
+                files.load([path], max_chars=1000)
+        self.assertEqual(reads, [1001])  # never the whole file
+        self.assertIn(path, str(caught.exception))
+
+    def test_converted_text_counts_toward_the_bound(self):
+        self.fake_tool("pdftotext", "i=0; while [ $i -lt 300 ]; do echo 0123456789; i=$((i+1)); done")
+        self.only_fakes_on_path()
+        first = self.write("a.pdf", b"%PDF-1.4 fake")
+        self.write("b.pdf", b"%PDF-1.4 fake")
+        with mock.patch.object(files, "convert", wraps=files.convert) as convert:
+            with self.assertRaises(files.TooLarge) as caught:
+                files.load([self.d], max_chars=5000)  # 3300 characters per file
+        self.assertEqual(convert.call_count, 2)
+        self.assertNotIn(first, str(caught.exception))
+
+    def test_cancel_stops_before_the_next_file(self):
+        paths = [self.write("{}.md".format(name), "x\n") for name in "abc"]
+        cancel = threading.Event()
+        real_convert = files.convert
+
+        def convert_then_cancel(path, **kwargs):
+            cancel.set()  # the user cancels while the first file is converted
+            return real_convert(path, **kwargs)
+
+        with mock.patch.object(files, "convert", side_effect=convert_then_cancel) as convert:
+            with self.assertRaises(files.Cancelled):
+                files.load(paths, cancel=cancel)
+        self.assertEqual(convert.call_count, 1)
+
+    def test_cancel_stops_ocr_between_pages(self):
+        self.fake_tool("pdftotext", r"printf '\f\n'")
+        self.fake_tool("pdftoppm", 'printf x > "$5-1.png"; printf x > "$5-2.png"')
+        self.fake_tool("tesseract", 'if [ "$1" = --list-langs ]; then echo eng; exit 0; fi\n'
+                                    'echo "OCR $1"')
+        self.only_fakes_on_path()
+        pdf = self.write("scan.pdf", b"%PDF-1.4 fake")
+        cancel = threading.Event()
+        pages = []
+        real_run_tool = files._run_tool
+
+        def run_tool(argv):
+            output = real_run_tool(argv)
+            if argv[0] == "tesseract" and argv[1] != "--list-langs":
+                pages.append(argv[1])
+                cancel.set()  # the user cancels during the first page
+            return output
+
+        with mock.patch.object(files, "_run_tool", side_effect=run_tool):
+            with self.assertRaises(files.Cancelled):
+                files.load([pdf], cancel=cancel)
+        self.assertEqual(len(pages), 1)
+
+
 class BundleTest(unittest.TestCase):
     def test_bundle_one_header_per_file(self):
         docs = [files.Doc("/x/a.md", "/x", "A\n"), files.Doc("/x/b.md", "/x", "B")]

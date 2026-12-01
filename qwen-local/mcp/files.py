@@ -9,8 +9,9 @@ Standard library only (plus external converters, when installed):
   go through ``pdftotext`` (OCR with ``tesseract`` when there is no text
   layer), documents through ``pandoc``; anything else is read as UTF-8;
 - :func:`load` does both, setting aside (with the reason) each file that
-  cannot be read, and :func:`bundle` joins the texts under one header per
-  file;
+  cannot be read, and stopping early (:class:`TooLarge`, :class:`Cancelled`)
+  when the material is over a size bound or the call is cancelled;
+  :func:`bundle` joins the texts under one header per file;
 - :func:`estimate_tokens` gives the character-based token estimate used to
   size the material.
 """
@@ -86,6 +87,29 @@ class ConversionError(Exception):
 
 class MissingTool(ConversionError):
     """The program needed to convert a file is not installed; the message names the package."""
+
+
+class TooLarge(Exception):
+    """The material is over the bound given to :func:`load`; the message says how far."""
+
+
+class Cancelled(Exception):
+    """The call was cancelled while the files were being read."""
+
+
+def _check_cancel(cancel, path):
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("cancelled while reading {}".format(path))
+
+
+def _read_at_most(handle, limit, path):
+    """All of ``handle``, or :class:`TooLarge` once it holds more than ``limit`` bytes."""
+    if limit is None:
+        return handle.read()
+    data = handle.read(max(limit, 0) + 1)
+    if len(data) > limit:
+        raise TooLarge("its text passes the limit once {} is read".format(path))
+    return data
 
 
 def estimate_tokens(text):
@@ -308,10 +332,10 @@ def _run_tool(argv):
     return _decode(done.stdout)
 
 
-def _decompress(path):
+def _decompress(path, limit=None):
     try:
         with DECOMPRESSORS[_extension(path)](path, "rb") as handle:
-            data = handle.read()
+            data = _read_at_most(handle, limit, path)
     except (OSError, EOFError, lzma.LZMAError) as exc:
         raise ConversionError("could not decompress: {}".format(exc)) from exc
     if _has_nul(data):
@@ -319,14 +343,20 @@ def _decompress(path):
     return _decode(data)
 
 
-def _ocr(path):
-    """OCR every page of the PDF ``path`` (Portuguese and English when available)."""
+def _ocr(path, cancel=None):
+    """OCR every page of the PDF ``path`` (Portuguese and English when available).
+
+    Raises :class:`Cancelled` between pages once ``cancel`` is set.
+    """
     langs = _run_tool(["tesseract", "--list-langs"]).split()
     lang = "por+eng" if "por" in langs else "eng"
     with tempfile.TemporaryDirectory(prefix="qwen-local-ocr-") as tmp:
         _run_tool(["pdftoppm", "-r", "300", "-png", path, os.path.join(tmp, "page")])
-        pages = sorted(glob.glob(os.path.join(tmp, "page*.png")))
-        return "\n".join(_run_tool(["tesseract", page, "-", "-l", lang]) for page in pages)
+        texts = []
+        for page in sorted(glob.glob(os.path.join(tmp, "page*.png"))):
+            _check_cancel(cancel, path)
+            texts.append(_run_tool(["tesseract", page, "-", "-l", lang]))
+        return "\n".join(texts)
 
 
 @functools.lru_cache(maxsize=None)
@@ -362,12 +392,12 @@ def _pandoc_text(path):
     return _run_tool([binary, "--sandbox", "-t", "plain", "--wrap=none", path])
 
 
-def _read_text(path):
+def _read_text(path, limit=None):
     with open(path, "rb") as handle:
-        return _decode(handle.read())
+        return _decode(_read_at_most(handle, limit, path))
 
 
-def _pdf_text(path):
+def _pdf_text(path, cancel=None):
     text = _run_tool(["pdftotext", "-layout", path, "-"])
     if text.strip():
         return text
@@ -376,10 +406,10 @@ def _pdf_text(path):
             "the PDF has no text layer (scanned?) and reading it needs OCR: "
             + _missing("tesseract")
         )
-    return _ocr(path)
+    return _ocr(path, cancel)
 
 
-def convert(path):
+def convert(path, *, limit=None, cancel=None):
     """The text of the file ``path``, chosen by its extension.
 
     ``.gz``/``.xz``/``.bz2`` are decompressed; ``.pdf`` goes through
@@ -388,32 +418,63 @@ def convert(path):
     -t plain`` (see :data:`PANDOC_SANDBOX_VERSION` for an older pandoc).
     Anything else is read as UTF-8, invalid bytes replaced.
 
-    Raises :class:`MissingTool`, :class:`ConversionError` or ``OSError``.
+    A file read or decompressed directly stops at ``limit`` bytes (raising
+    :class:`TooLarge`), and OCR stops between pages once ``cancel`` is set
+    (raising :class:`Cancelled`). Raises :class:`MissingTool`,
+    :class:`ConversionError` or ``OSError``.
     """
     ext = _extension(path)
     if ext in DECOMPRESSORS:
-        return _decompress(path)
+        return _decompress(path, limit)
     if ext == ".pdf":
-        return _pdf_text(path)
+        return _pdf_text(path, cancel)
     if ext in PANDOC_EXTENSIONS:
         return _pandoc_text(path)
-    return _read_text(path)
+    return _read_text(path, limit)
 
 
-def load(paths, *, exclude=()):
+def _size(path):
+    try:
+        return os.stat(path).st_size
+    except OSError:
+        return 0  # reading it will fail, and say why
+
+
+def load(paths, *, exclude=(), max_chars=None, cancel=None):
     """Expand ``paths`` (leaving out ``exclude``) and convert each file; return a :class:`LoadResult`.
 
     ``docs`` holds a :class:`Doc` per file read, in :func:`expand`'s order;
     ``skipped`` the ``(path, reason)`` of each file left out, sorted, so a
-    missing converter costs only that file. Raises what :func:`expand` raises.
+    missing converter costs only that file.
+
+    With ``max_chars``, the material is refused with :class:`TooLarge` as
+    early as can be told: before anything is read, when the files read as
+    plain text add up to more bytes than that (a PDF or a document can be far
+    larger than its text, so those are counted once converted); while
+    decompressing; and as soon as the text read so far passes it. ``cancel``
+    (a ``threading.Event``) is checked before each file and between OCR
+    pages, raising :class:`Cancelled`. Raises what :func:`expand` raises.
     """
     skipped = []
+    found = expand(paths, skipped, exclude)
+    if max_chars is not None:
+        plain = sum(_size(path) for path, _ in found if _extension(path) not in CONVERTIBLE)
+        if plain > max_chars:
+            raise TooLarge("its files come to {:,} bytes (~{:.1f} MB)".format(plain, plain / 1e6))
     docs = []
-    for path, base in expand(paths, skipped, exclude):
+    total = 0
+    for path, base in found:
+        _check_cancel(cancel, path)
+        limit = None if max_chars is None else max_chars - total
         try:
-            docs.append(Doc(path, base, convert(path)))
+            text = convert(path, limit=limit, cancel=cancel)
         except (ConversionError, OSError) as exc:
             skipped.append((path, _reason(exc)))
+            continue
+        total += len(text)
+        if max_chars is not None and total > max_chars:
+            raise TooLarge("its text passes the limit once {} is read".format(path))
+        docs.append(Doc(path, base, text))
     return LoadResult(docs, sorted(skipped))
 
 

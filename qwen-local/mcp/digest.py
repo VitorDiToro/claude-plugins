@@ -49,6 +49,11 @@ MEASURE_SAMPLE = 200_000  # characters per sample of longer material
 MEASURE_SAMPLES = 3  # evenly spaced samples of longer material
 SAFETY_FACTOR = 0.9  # parts hold 90% of their tokens at the measured ratio
 
+# Characters per token of the early size bound (:func:`char_bound`): more than
+# any real text holds, so material over the bound is too large however it is
+# counted, and is refused before it is copied, measured or numbered.
+BOUND_CHARS_PER_TOKEN = 4
+
 
 class ModelUnavailable(Exception):
     """The local model could not be reached, or failed partway: there is no result."""
@@ -241,6 +246,15 @@ def _last_line(first, chunk):
 
 def _max_parts(cfg):
     return max(cfg.max_parts, 1)
+
+
+def char_bound(cfg):
+    """Most characters material may have before it is refused unread.
+
+    ``cfg.max_parts`` parts (at least 1) of ~80K tokens at
+    :data:`BOUND_CHARS_PER_TOKEN` characters per token.
+    """
+    return _max_parts(cfg) * CONSOLIDATE_PART_TOKENS * BOUND_CHARS_PER_TOKEN
 
 
 def _samples(text):

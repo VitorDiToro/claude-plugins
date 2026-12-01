@@ -20,6 +20,7 @@ import unittest
 from unittest import mock
 
 import digest
+import files
 import server
 from fake_openai import FakeOpenAI
 
@@ -289,6 +290,45 @@ class ConsolidateTest(ReadFilesTestBase):
         self.assertIn("2 parts", body)
         self.assertEqual(fake.requests, [])
         self.assertEqual(self.records()[-1]["source"], "none")
+
+    def test_huge_file_refused_without_reading_it(self):
+        fake = self.fake(chat_response=_reply(ANSWER), tokens_per_char=0.3)
+        self.write("docs/a.md", "alpha\n")
+        big = self.write("docs/big.log", "text line\n" * 1000)
+        os.truncate(big, 97_000_000)  # sparse: takes no disk space
+        for mode, output in (("consolidar", None), ("transformar", self.out)):
+            with self.subTest(mode=mode), \
+                    mock.patch.object(files, "convert", wraps=files.convert) as convert:
+                result = server.qwen_read_files([self.docs], "x", mode=mode, output_path=output)
+                convert.assert_not_called()
+                header, body = _header(result), _body(result)
+                self.assertEqual((header["source"], header["note"]), ("none", "too-large"))
+                self.assertNotIn("log", header)
+                self.assertIn("97,000,006 bytes", body)
+                self.assertIn("2,560,000 characters", body)
+                self.assertEqual(self.records()[-1]["note"], "too-large")
+        self.assertEqual(fake.requests, [])
+        self.assertEqual(fake.tokenize_requests, [])
+        self.assertEqual(os.listdir(os.path.join(self.runs, "out")), [])  # no log copy
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_cancel_while_loading_stops_before_the_next_file(self):
+        fake = self.fake(chat_response=_reply(ANSWER))
+        self.two_docs()
+        cancel = threading.Event()
+        real_convert = files.convert
+
+        def convert_then_cancel(path, **kwargs):
+            cancel.set()
+            return real_convert(path, **kwargs)
+
+        with mock.patch.object(files, "convert", side_effect=convert_then_cancel) as convert:
+            result = server.qwen_read_files([self.docs], "x", cancel=cancel)
+        self.assertEqual(convert.call_count, 1)
+        self.assertEqual((_header(result)["source"], _header(result)["note"]),
+                         ("none", "cancelled"))
+        self.assertEqual(fake.requests, [])
+        self.assertEqual(self.records()[-1]["note"], "cancelled")
 
     @unittest.skipIf(os.geteuid() == 0, "root may write to any folder")
     def test_write_failure_returns_answer_inline(self):
