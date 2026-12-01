@@ -161,18 +161,29 @@ def _wait_until(condition, seconds):
     return True
 
 
+def _group_alive(pgid):
+    """True while any process of the group ``pgid`` exists (a zombie counts until reaped)."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # only processes we may not signal are left
+    return True
+
+
 def _end_group(proc, drain):
     """End every process of the command: SIGTERM, then SIGKILL after :data:`KILL_GRACE_S`.
 
-    The shell itself is killed outright first: being interactive, it ignores
-    SIGTERM, and it would print a ``tcsetattr`` error into the output on
-    seeing its subshell die from the signal.
+    The group has ended once the shell is reaped and no process of the group
+    is left. The output pipe says nothing about that: a child that ignores
+    SIGTERM may write to a file and not hold the pipe at all.
     """
-    proc.kill()
     _signal_group(proc.pid, signal.SIGTERM)
-    if not _wait_until(lambda: proc.poll() is not None and drain.done.is_set(), KILL_GRACE_S):
+    if not _wait_until(lambda: proc.poll() is not None and not _group_alive(proc.pid),
+                       KILL_GRACE_S):
         _signal_group(proc.pid, signal.SIGKILL)
-        drain.done.wait(PIPE_GRACE_S)  # what they wrote before dying is still in the pipe
+    drain.done.wait(PIPE_GRACE_S)  # what they wrote before dying may still be in the pipe
 
 
 def execute(command, *, cwd, timeout_s, cancel=None):
@@ -190,12 +201,16 @@ def execute(command, *, cwd, timeout_s, cancel=None):
     started = time.monotonic()
     # bash's own stderr is /dev/null: that drops the two "no job control"
     # warnings an interactive shell prints without a terminal, whatever the
-    # language. ``exec 2>&1`` then sends the command's stderr (and bash's
-    # errors about it, such as a syntax error) into the output. The subshell
-    # stops the interactive shell from printing "exit" for the ``exit``
-    # builtin, and the newlines let the command end in a comment or a heredoc.
+    # language. The first ``exec 2>&1`` sends bash's errors about the command
+    # line itself (a syntax error) into the output. While the command runs,
+    # the outer shell's stderr is /dev/null again, so its own reports stay out
+    # of the output (it prints a ``tcsetattr`` error when the subshell dies
+    # from a signal), and the inner ``exec 2>&1`` merges the command's stderr
+    # into the output. The subshell stops the interactive shell from printing
+    # "exit" for the ``exit`` builtin, and the newlines let the command end in
+    # a comment or a heredoc.
     proc = subprocess.Popen(
-        ["bash", "-ic", "exec 2>&1\n(\n" + command + "\n)"],
+        ["bash", "-ic", "exec 2>&1\n{ (\nexec 2>&1\n" + command + "\n) ; } 2>/dev/null"],
         cwd=cwd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,

@@ -132,6 +132,23 @@ class ExecuteTest(unittest.TestCase):
         self.assertLess(r.duration_s, 4)
         self.assertTrue(_wait_gone(pid), "a process ignoring SIGTERM survived")
 
+    def test_sigterm_ignored_without_the_pipe_escalates_to_sigkill(self):
+        # The child's output goes elsewhere, so the pipe reaches EOF as soon as
+        # the shell dies; the group must still get SIGKILL.
+        command = ("bash -c 'trap \"\" TERM; exec sleep 120' >/dev/null 2>&1 & "
+                   "echo $! > pid; sleep 30")
+        with mock.patch.object(run, "KILL_GRACE_S", 0.5):
+            r = run.execute(command, cwd=self.tmp, timeout_s=1)
+        pid = self._pid_file()
+        self.assertTrue(r.timed_out)
+        self.assertLess(r.duration_s, 4)
+        self.assertTrue(_wait_gone(pid), "a TERM-ignoring child off the pipe survived")
+
+    def test_command_killed_by_signal_has_no_shell_noise(self):
+        r = run.execute("echo before; kill -TERM $BASHPID; echo after", cwd=self.tmp,
+                        timeout_s=10)
+        self.assertEqual((r.exit_code, r.output), (143, "before\n"))
+
     def test_background_child_holding_pipe(self):
         r = run.execute("sleep 30 & echo $! > pid; echo done", cwd=self.tmp, timeout_s=60)
         pid = self._pid_file()
