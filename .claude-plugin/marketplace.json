@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Marketplace pessoal de plugins do Claude Code.",
-    "version": "1.3.0"
+    "version": "1.4.0"
   },
   "plugins": [
     {
@@ -28,6 +28,11 @@
       "name": "qwen-local",
       "source": "./qwen-local",
       "description": "Economiza o limite de uso do Claude delegando a um modelo local (llama-server) a leitura de saídas longas de comandos, logs e documentos locais: o Claude recebe só a resposta e o caminho do material completo, e resultados longos, como resumos e traduções, vão direto para um arquivo."
+    },
+    {
+      "name": "managing-backlog-tasks",
+      "source": "./managing-backlog-tasks",
+      "description": "Gerencia tasks em arquivos Markdown individuais na pasta backlog/ integradas ao fluxo superpowers (compatível com o TUI board task-viewer)."
     }
   ]
 }

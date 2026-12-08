@@ -1,0 +1,10 @@
+{
+  "name": "managing-backlog-tasks",
+  "version": "1.0.0",
+  "description": "Gerencia tasks em arquivos Markdown individuais na pasta backlog/ integradas ao fluxo superpowers (compatível com o TUI board task-viewer).",
+  "author": {
+    "name": "Vitor",
+    "email": "vitorrditoro@gmail.com"
+  },
+  "keywords": ["backlog", "tasks", "markdown", "superpowers", "task-viewer"]
+}
