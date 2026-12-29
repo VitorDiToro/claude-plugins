@@ -1,0 +1,214 @@
+% projectdoc.sty: the vocabulary and look of documents made by project-documenter.
+% Compiles with XeTeX (TeX Live or Tectonic). Fonts load by file name, not by system name.
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{projectdoc}[2026/12/29 project-documenter 1.0.0]
+
+\RequirePackage{fontspec}
+\RequirePackage[a4paper,margin=2.4cm,headheight=14pt]{geometry}
+\RequirePackage{xcolor,graphicx,adjustbox,float,caption}
+\RequirePackage[section,above,below]{placeins}
+\RequirePackage{booktabs,longtable,array,enumitem,parskip}
+\RequirePackage[nobottomtitles*]{titlesec}
+\RequirePackage{fancyhdr}
+\RequirePackage{listings,textcomp,xfp,etoolbox}
+\RequirePackage{tikz}
+\usetikzlibrary{arrows.meta,backgrounds,calc,positioning}
+\RequirePackage[most]{tcolorbox}
+\RequirePackage[hidelinks,unicode]{hyperref}
+
+% --- Fonts and colors -------------------------------------------------------
+\setmainfont{texgyrepagella}[Ligatures=TeX,Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\setsansfont{texgyreheros}[Ligatures=TeX,Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\IfFontExistsTF{DejaVuSansMono.ttf}
+  {\setmonofont{DejaVuSansMono}[Extension=.ttf,UprightFont=*,BoldFont=*-Bold,ItalicFont=*-Oblique,BoldItalicFont=*-BoldOblique,Scale=0.82]}
+  {\setmonofont{lmmono10-regular.otf}[Scale=0.95]}
+
+\definecolor{pdaccent}{HTML}{2F5D8A}
+\definecolor{pdmuted}{HTML}{5F6B7A}
+\definecolor{pdcodebg}{HTML}{F6F8FA}
+\definecolor{pdrule}{HTML}{D0D7DE}
+\definecolor{pdwarn}{HTML}{B7791F}
+\definecolor{pdstring}{HTML}{1F6F43}
+
+% --- Page look --------------------------------------------------------------
+\emergencystretch=3em
+\setcounter{tocdepth}{2}
+\renewcommand{\bottomtitlespace}{0.14\textheight}   % less room than this: the heading goes to the next page
+\titleformat{\section}{\sffamily\bfseries\Large\color{pdaccent}}{\thesection}{0.7em}{}
+\titleformat{\subsection}{\sffamily\bfseries\large}{\thesubsection}{0.7em}{}
+\titleformat{\subsubsection}{\sffamily\bfseries\normalsize}{\thesubsubsection}{0.7em}{}
+\captionsetup{font={small,sf},labelfont={bf,color=pdaccent}}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{pdmuted}\doctitle}
+\fancyhead[R]{\small\sffamily\color{pdmuted}\docsubtitle}
+\fancyfoot[C]{\small\sffamily\color{pdmuted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcommand{\makecover}{%
+  \begin{titlepage}\sffamily
+    \vspace*{0.28\textheight}
+    {\color{pdaccent}\rule{4cm}{3pt}\par}\vspace{1.2em}
+    {\Huge\bfseries\doctitle\par}\vspace{0.8em}
+    {\Large\color{pdmuted}\docsubtitle\par}
+    \vfill
+    {\color{pdmuted}\docdate\ifdefempty{\doccommit}{}{\quad\textbullet\quad\texttt{\doccommit}}\par}
+  \end{titlepage}}
+
+% --- References to project files --------------------------------------------
+% \src{path}{12-20}, or \src{path}{} for a whole file or folder. The path is printed as is and may break after / . _ - and spaces.
+\ExplSyntaxOn
+\cs_new_protected:Npn \pd_breakable:n #1
+  {
+    \str_map_inline:nn {#1}
+      {
+        \str_if_eq:nnTF {##1} { ~ } { \  } { ##1 }
+        \str_case:nn {##1} { {/}{\allowbreak} {.}{\allowbreak} {_}{\allowbreak} {-}{\allowbreak} }
+      }
+  }
+\cs_new_protected:Npn \pd_path:n #1 { \pd_breakable:n {#1} }
+\newcommand{\pdpath}[1]{\pd_path:n {#1}}
+\ExplSyntaxOff
+\newcommand{\pd@specials}{\catcode`\%=12\relax\catcode`\#=12\relax}
+\DeclareRobustCommand{\src}{\begingroup\pd@specials\pd@src}
+\newcommand{\pd@src}[2]{\endgroup{\ttfamily\color{pdaccent}\pdpath{#1}\ifblank{#2}{}{:\pdpath{#2}}}}
+
+% --- Code -------------------------------------------------------------------
+% listings prints a character that it does not know before the word that has it. Make it know all the characters
+% of the code font. A character that the font does not have is in the log as "Missing character".
+\ExplSyntaxOn
+\cs_new:Npn \pd_code_character:n #1 { \iffontchar \font #1 ~ \char_generate:nn {#1} { 12 } \fi }
+\group_begin:
+  \ttfamily
+  \cs_gset:Npx \lst@DefEC
+    {
+      \exp_not:N \lst@CCECUse \exp_not:N \lst@ProcessLetter
+      \int_step_function:nnN { "80 } { "1FFFF } \pd_code_character:n
+      \char_generate:nn { 0 } { 12 }
+    }
+\group_end:
+\ExplSyntaxOff
+% A long key or hash is one word for listings. Cut it in pieces, so that a line can break between them.
+\newcommand{\pd@cutword}{\ifnum\lst@length>23 \lst@ifletter\lst@Output\else\lst@OutputOther\fi\fi}
+\def\lst@ProcessLetter{\lst@whitespacefalse\pd@cutword\lst@AppendLetter}
+\def\lst@ProcessDigit{\lst@whitespacefalse\pd@cutword
+  \lst@ifletter\expandafter\lst@AppendLetter\else\expandafter\lst@AppendOther\fi}
+
+\lstdefinelanguage{pdjavascript}{
+  keywords={async,await,break,case,catch,class,const,continue,default,delete,do,else,enum,export,extends,false,finally,for,from,function,if,implements,import,in,instanceof,interface,let,new,null,of,private,public,readonly,return,static,super,switch,this,throw,true,try,type,typeof,undefined,var,void,while,yield},
+  sensitive=true,comment=[l]{//},morecomment=[s]{/*}{*/},morestring=[b]',morestring=[b]",morestring=[b]`}
+\lstdefinelanguage{pdrust}{
+  keywords={as,async,await,break,const,continue,crate,dyn,else,enum,extern,false,fn,for,if,impl,in,let,loop,match,mod,move,mut,pub,ref,return,self,Self,static,struct,super,trait,true,type,unsafe,use,where,while},
+  sensitive=true,comment=[l]{//},morecomment=[s]{/*}{*/},morestring=[b]"}
+\lstdefinelanguage{pdgo}{
+  keywords={break,case,chan,const,continue,default,defer,else,fallthrough,for,func,go,goto,if,import,interface,map,nil,package,range,return,select,struct,switch,type,var,true,false},
+  sensitive=true,comment=[l]{//},morecomment=[s]{/*}{*/},morestring=[b]",morestring=[b]`}
+\lstdefinelanguage{pdconfig}{comment=[l]{\#},morestring=[b]",morestring=[b]'}
+\lstdefinelanguage{pdjson}{keywords={true,false,null},morestring=[b]"}
+
+\newcommand{\pd@lang}[2]{\@namedef{pd@lang@#1}{#2}}
+\pd@lang{python}{Python}\pd@lang{py}{Python}
+\pd@lang{bash}{bash}\pd@lang{sh}{bash}\pd@lang{shell}{bash}
+\pd@lang{c}{C}\pd@lang{cpp}{C++}\pd@lang{java}{Java}\pd@lang{csharp}{[Sharp]C}
+\pd@lang{sql}{SQL}\pd@lang{html}{HTML}\pd@lang{xml}{XML}\pd@lang{php}{PHP}\pd@lang{ruby}{Ruby}
+\pd@lang{perl}{Perl}\pd@lang{makefile}{make}
+\pd@lang{javascript}{pdjavascript}\pd@lang{js}{pdjavascript}\pd@lang{jsx}{pdjavascript}
+\pd@lang{typescript}{pdjavascript}\pd@lang{ts}{pdjavascript}\pd@lang{tsx}{pdjavascript}
+\pd@lang{rust}{pdrust}\pd@lang{go}{pdgo}\pd@lang{json}{pdjson}
+\pd@lang{yaml}{pdconfig}\pd@lang{yml}{pdconfig}\pd@lang{toml}{pdconfig}\pd@lang{ini}{pdconfig}\pd@lang{dockerfile}{pdconfig}
+\newcommand{\pd@uselang}[1]{%
+  \@ifundefined{pd@lang@#1}{\lstset{language={}}}{%
+    \edef\pd@tmp{\noexpand\lstset{language=\@nameuse{pd@lang@#1}}}\pd@tmp}}
+
+\lstdefinestyle{projectdoc}{
+  basicstyle=\ttfamily\footnotesize,columns=fullflexible,keepspaces=true,upquote=true,
+  breaklines=true,breakatwhitespace=false,postbreak=\mbox{\textcolor{pdmuted}{$\hookrightarrow$}\space},
+  showstringspaces=false,tabsize=4,extendedchars=true,
+  keywordstyle=\color{pdaccent}\bfseries,commentstyle=\color{pdmuted},stringstyle=\color{pdstring},
+  backgroundcolor=\color{pdcodebg},frame=single,rulecolor=\color{pdrule},framesep=5pt,
+  xleftmargin=6pt,xrightmargin=6pt,aboveskip=0.3em,belowskip=0.9em}
+\lstset{style=projectdoc}
+
+% \begin{codeblock}{language}{path}{12-20}: a real excerpt from the project.
+\lstnewenvironment{codeblock}[3]
+  {\endgraf\addvspace{0.7em}\noindent{\footnotesize\pd@src@label{#2}{#3}}\endgraf\nopagebreak\pd@uselang{#1}}
+  {}
+\newcommand{\pd@src@label}[2]{{\ttfamily\color{pdmuted}\pdpath{#1}\ifblank{#2}{}{:\pdpath{#2}}}}
+\let\pd@codeblock\codeblock
+\renewcommand{\codeblock}{\begingroup\pd@specials\pd@codeblock@args}
+\newcommand{\pd@codeblock@args}[3]{\endgroup\pd@codeblock{#1}{#2}{#3}}
+% \begin{shell}: commands that do not come from a file.
+\lstnewenvironment{shell}{\lstset{language=bash}}{}
+
+% --- Boxes and steps --------------------------------------------------------
+\newtcolorbox{concept}[1]{enhanced,breakable,colback=pdaccent!5,colframe=pdaccent,boxrule=0pt,leftrule=3pt,
+  arc=0pt,fonttitle=\sffamily\bfseries,coltitle=pdaccent,colbacktitle=pdaccent!5,title={#1},
+  toptitle=2mm,top=0.5mm,
+  before skip=0.8em,after skip=0.8em}
+\newtcolorbox{warning}{enhanced,breakable,colback=pdwarn!7,colframe=pdwarn,boxrule=0pt,leftrule=3pt,arc=0pt,
+  before skip=0.8em,after skip=0.8em}
+\newlist{steps}{enumerate}{2}
+\setlist[steps]{label=\sffamily\bfseries\color{pdaccent}\arabic*.,leftmargin=2.2em}
+
+% --- Tables: rows with space between them, cells that are not stretched -----
+\renewcommand{\arraystretch}{1.25}
+\g@addto@macro\@arrayparboxrestore{\rightskip\@flushglue\@rightskip\rightskip\hyphenpenalty=10000\relax}
+
+% --- Figures ----------------------------------------------------------------
+% A figure that does not fit moves to the next page and the text fills this one. It stays in its section.
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.75}
+\newcommand{\pd@beginfigure}{\ifinner\def\pd@place{H}\else\def\pd@place{!htbp}\fi
+  \expandafter\figure\expandafter[\pd@place]\centering}
+\newcommand{\pd@figure}[2]{%
+  \begingroup\pd@beginfigure
+    \adjustbox{max width=\linewidth,max totalheight=0.7\textheight}{\includegraphics{#1}}%
+    \caption{#2}%
+  \endfigure\endgroup}
+\newcommand{\diagram}[2]{\pd@figure{diagrams/#1.pdf}{#2}}
+\newcommand{\image}[2]{\pd@figure{images/#1}{#2}}
+
+% --- Sequence diagrams: positions are computed, never typed -----------------
+\newcounter{pdseqp}\newcounter{pdseqs}
+\newcommand{\pd@seq@gap}{4.4}
+\newcommand{\pd@seq@y}{-0.85*\value{pdseqs}-0.35}
+\newcommand{\pd@seq@x}[1]{\@ifundefined{pdseq@x@#1}%
+  {\PackageError{projectdoc}{Unknown participant '#1'}{Declare it with \string\participant.}0}%
+  {\@nameuse{pdseq@x@#1}}}
+\newenvironment{sequence}[1]{%
+  \def\pd@seq@caption{#1}\setcounter{pdseqp}{0}\setcounter{pdseqs}{0}\gdef\pd@seq@list{}%
+  \pd@beginfigure
+  \adjustbox{max width=\linewidth,max totalheight=0.7\textheight,bgcolor=white}\bgroup
+  \begin{tikzpicture}[
+    actor/.style={draw=pdaccent,fill=pdaccent!8,rounded corners=2pt,minimum height=0.8cm,minimum width=2cm,
+      text width=3.2cm,align=center,font=\sffamily\small},
+    msg/.style={-{Latex[length=2.2mm]},draw=pdaccent,line width=0.7pt},
+    reply/.style={-{Latex[length=2.2mm]},draw=pdmuted,line width=0.6pt,dashed},
+    lbl/.style={font=\sffamily\footnotesize,align=center,inner sep=2pt}]}%
+ {\begin{scope}[on background layer]
+    \expandafter\pd@seq@lifelines\pd@seq@list\relax
+  \end{scope}
+  \end{tikzpicture}\egroup
+  \caption{\pd@seq@caption}\endfigure}
+\def\pd@seq@lifelines#1{\ifx#1\relax\else
+  \draw[pdrule,line width=0.8pt] ({\pd@seq@x{#1}},-0.4) -- ({\pd@seq@x{#1}},{-0.85*\value{pdseqs}-1.0});%
+  \expandafter\pd@seq@lifelines\fi}
+\newcommand{\participant}[2]{%
+  \expandafter\xdef\csname pdseq@x@#1\endcsname{\fpeval{\pd@seq@gap*\value{pdseqp}}}%
+  \stepcounter{pdseqp}\g@addto@macro\pd@seq@list{{#1}}%
+  \node[actor] at ({\pd@seq@x{#1}},0) {#2};}
+\newcommand{\pd@seq@arrow}[4]{\stepcounter{pdseqs}%
+  \draw[#1] ({\pd@seq@x{#2}},{\pd@seq@y}) -- node[lbl,above,text width={abs(\pd@seq@x{#3}-\pd@seq@x{#2})*1cm-0.5cm}] {#4}
+    ({\pd@seq@x{#3}},{\pd@seq@y});}
+\newcommand{\msg}[3]{\pd@seq@arrow{msg}{#1}{#2}{#3}}
+\newcommand{\reply}[3]{\pd@seq@arrow{reply}{#1}{#2}{#3}}
+\newcommand{\selfmsg}[2]{\stepcounter{pdseqs}%
+  \draw[msg] ({\pd@seq@x{#1}},{\pd@seq@y}) -- ++(0.7,0) -- node[lbl,right,fill=white] {#2} ++(0,-0.4) -- ++(-0.7,0);%
+  \stepcounter{pdseqs}}
+
+% --- Tell build.sh which section file a warning belongs to -------------------
+\AddToHook{file/before}{\typeout{PDFILE \CurrentFilePath/\CurrentFile}}
+
+\endinput

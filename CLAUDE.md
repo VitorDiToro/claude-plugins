@@ -8,8 +8,9 @@ This repo **is** a Claude Code plugin marketplace named `ditoro-plugins` (publis
 https://github.com/VitorDiToro/claude-plugins). Not application code — a catalog of plugins, each
 shipping one or more skills. No build step; the "code" is mostly Markdown skills plus JSON manifests
 that Claude Code reads. Exceptions: `revisor-academico` ships Python helper scripts (stdlib-only, plus
-`hunspell` + the `pt_BR` dictionary at runtime), and `qwen-local` ships a stdlib-only Python MCP
-server (`qwen-local/mcp/`); both have `unittest` tests — see
+`hunspell` + the `pt_BR` dictionary at runtime), `qwen-local` ships a stdlib-only Python MCP
+server (`qwen-local/mcp/`), and `project-documenter` ships Python and Bash scripts that build LaTeX
+documents; all have `unittest` tests — see
 [docs/development.md](docs/development.md#skills-with-scripts).
 
 ## Three independent version layers

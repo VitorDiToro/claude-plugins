@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Marketplace pessoal de plugins do Claude Code.",
-    "version": "1.4.0"
+    "version": "1.5.0"
   },
   "plugins": [
     {
@@ -33,6 +33,11 @@
       "name": "managing-backlog-tasks",
       "source": "./managing-backlog-tasks",
       "description": "Gerencia tasks em arquivos Markdown individuais na pasta backlog/ integradas ao fluxo superpowers (compatível com o TUI board task-viewer)."
+    },
+    {
+      "name": "project-documenter",
+      "source": "./project-documenter",
+      "description": "Documenta qualquer projeto de software em LaTeX/PDF ou em Markdown, para devs (técnico) ou para gestores e product owners (overview), com diagramas, conferência de cada seção com o código em paralelo e atualização só do que mudou."
     }
   ]
 }

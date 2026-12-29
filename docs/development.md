@@ -3,7 +3,7 @@
 This repository **is** a Claude Code plugin marketplace (`ditoro-plugins`): a catalog of plugins,
 each shipping one or more skills. There is no build step — the "code" is mostly Markdown skills plus
 JSON manifests that Claude Code reads. A plugin may also ship Python code with its own tests
-(`revisor-academico`'s helper scripts and `qwen-local`'s MCP server; see
+(the helper scripts of `revisor-academico` and `project-documenter`, and `qwen-local`'s MCP server; see
 [Skills with scripts](#skills-with-scripts)).
 
 ## Repository structure
@@ -102,6 +102,17 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 Tests that need `pdftotext` or `pandoc` are skipped when it is not installed, and
 `test_integration.py`, which runs against the real model server, is skipped when nothing answers
 on `QWEN_LOCAL_URL`.
+
+`project-documenter` ships Python (standard library only) and Bash scripts, with `unittest` modules
+next to them and fixtures under `tests/`:
+
+```
+cd project-documenter/skills/project-documenter/scripts
+python3 -m unittest
+```
+
+They need Graphviz and Poppler. The tests that compile PDFs are skipped without a LaTeX engine, and the
+ones that export draw.io diagrams are skipped without Chrome or access to `viewer.diagrams.net`.
 
 ## Conventions
 
