@@ -1,0 +1,11 @@
+{
+  "name": "project-documenter",
+  "version": "1.0.0",
+  "description": "Documenta qualquer projeto de software em LaTeX/PDF ou em Markdown, para devs (técnico) ou para gestores e product owners (overview), com diagramas, conferência de cada seção com o código em paralelo e atualização só do que mudou.",
+  "author": {
+    "name": "Vitor",
+    "email": "vitorrditoro@gmail.com"
+  },
+  "license": "MIT",
+  "keywords": ["documentation", "latex", "pdf", "markdown", "drawio", "graphviz", "architecture", "onboarding", "overview", "ste100"]
+}

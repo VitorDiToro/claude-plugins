@@ -1,0 +1,60 @@
+\section{Vocabulary}
+
+The service reads each request and stores the result.
+The entry point is \src{src/my_mod/a%b#c&d.py}{10-12}.
+A long path wraps: \src{src/very_long_package_name/another_long_package/deeply_nested_module/implementation_details_file.py}{120-145}.
+A path can have accents and spaces: \src{docs/visão geral.md}{3}.
+
+The core lives in \src{src/core}{} and nowhere else.
+
+\begin{concept}{Backpressure}
+A slow consumer tells the producer to wait. This keeps the queue short.
+\end{concept}
+
+\begin{codeblock}{python}{src/my_mod/a%b#c&d.py}{10-12}
+msg = "Não há seção"  # ação → próxima ├── árvore
+if msg:
+    very_long_call(argument_number_one="aaaaaaaaaaaaaaaaaaaa", argument_number_two="bbbbbbbbbbbbbbbbbbbbbbbbbbbb", argument_number_three="cccccccccccccccccccccccc", argument_four="dddddddddddd")
+\end{codeblock}
+
+\begin{codeblock}{unknownlang}{conf/app.conf}{1}
+key = "value with 100% & $dollar #hash"
+\end{codeblock}
+
+\begin{warning}
+Stop the worker before you delete the queue.
+\end{warning}
+
+\begin{steps}
+  \item Install the dependencies.
+  \item Start the server.
+\end{steps}
+
+\begin{shell}
+npm install && npm run "start:dev"
+\end{shell}
+
+\diagram{flow}{Request flow}
+
+\image{pixel.png}{A small image}
+
+\begin{sequence}{Login}
+  \participant{user}{User}
+  \participant{api}{API server}
+  \participant{db}{Database}
+  \msg{user}{api}{POST /login}
+  \selfmsg{api}{validate the token}
+  \msg{api}{db}{find user\_id}
+  \reply{db}{api}{user row}
+  \reply{api}{user}{200 OK}
+\end{sequence}
+
+\begin{longtable}{@{}p{0.3\linewidth}p{0.62\linewidth}@{}}
+\toprule
+Name & Purpose \\
+\midrule
+\endhead
+API server & Receives requests and validates them. \\
+Worker & Runs jobs from the queue. \\
+\bottomrule
+\end{longtable}
